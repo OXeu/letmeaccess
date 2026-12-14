@@ -67,7 +67,7 @@ jobs:
             letmeaccess-*.tar.gz.sha256
 
   publish-crates:
-    needs: verify
+    needs: [verify, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
