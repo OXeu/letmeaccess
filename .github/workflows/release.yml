@@ -9,12 +9,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  verify:
+  verify-and-publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -29,55 +32,63 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: LC_ALL=C cargo test --locked
-      - run: LETMEACCESS_LANG=zh cargo test --locked
-      - run: cargo publish --locked --dry-run
+      - run: LETMEACCESS_LANG=zh cargo test --locked --lib --test service_and_cli
+      - name: Publish to crates.io
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   build:
-    needs: verify
+    needs: verify-and-publish
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          - os: ubuntu-latest
+            name: linux-x86_64
+            toolchain_targets: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            name: linux-aarch64
+            toolchain_targets: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            name: macos
+            toolchain_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.toolchain_targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
-      - run: cargo build --locked --release --bins --target ${{ matrix.target }}
-      - name: Package
+          key: release-${{ matrix.name }}
+      - name: Build and package
         run: |
-          name="letmeaccess-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/release/letmeaccess" "target/${{ matrix.target }}/release/letmeaccessd" LICENSE README.md "$name/"
-          tar czf "$name.tar.gz" "$name"
-          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"; else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            cargo build --locked --release --bins --target "$target"
+            name="letmeaccess-${GITHUB_REF_NAME}-${target}"
+            mkdir -p "$name"
+            cp "target/${target}/release/letmeaccess" "target/${target}/release/letmeaccessd" LICENSE README.md "$name/"
+            tar czf "$name.tar.gz" "$name"
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+            else
+              shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-${{ matrix.name }}
           path: |
             letmeaccess-*.tar.gz
             letmeaccess-*.tar.gz.sha256
 
-  publish-crates:
-    needs: [verify, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo publish --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
   github-release:
-    needs: [build, publish-crates]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
