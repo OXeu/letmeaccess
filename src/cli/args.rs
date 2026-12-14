@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::{
     ArgAction, Args, ColorChoice, Command, CommandFactory, FromArgMatches, Parser, Subcommand,
+    parser::ValueSource,
 };
 
 use crate::i18n::{self, Locale, t};
@@ -18,10 +19,13 @@ pub(super) struct Cli {
         global = true,
         env = "LETMEACCESS_SOCK",
         hide_env_values = true,
-        default_value = "./letmeaccess.sock",
+        default_value_os_t = crate::config::default_socket_path(),
         value_name = "PATH"
     )]
     pub socket: PathBuf,
+
+    #[arg(skip)]
+    pub socket_explicit: bool,
 
     /// Print results as JSON
     #[arg(long, global = true)]
@@ -79,6 +83,10 @@ fn about_zh(path: &str) -> Option<&'static str> {
         "sessions kick" => "断开指定会话，或断开指定用户或目标的全部会话",
         "init" => "离线创建示例配置，相对路径以配置文件所在目录为准",
         "validate" => "离线检查配置，统计用户、公钥和目标数量",
+        "service" => "管理 letmeaccessd 的 systemd 服务",
+        "service unit" => "打印生成的 systemd 服务配置而不安装",
+        "service install" => "安装并启动 letmeaccessd 的 systemd 服务",
+        "service uninstall" => "停止并移除 letmeaccessd 的 systemd 服务",
         _ => return None,
     })
 }
@@ -99,8 +107,17 @@ fn help_zh(path: &str, id: &str) -> Option<&'static str> {
         (_, "host_key_file") => "读取主机公钥文件，使用 - 从标准输入读取",
         ("targets add", "host") => "主机名或 IP 地址",
         ("targets add", "port") => "SSH 端口",
-        ("init", "listen") => "SSH 监听地址",
+        (_, "listen") => "SSH 监听地址",
         ("init", "force") => "覆盖已有配置文件",
+        (_, "user") => "使用当前用户的 systemd 服务",
+        (_, "system") => "使用系统级 systemd 服务",
+        (_, "name") => "服务名称，不含 .service 后缀",
+        (_, "binary") => "letmeaccessd 可执行文件路径",
+        (_, "run_as") => "运行系统级服务的用户",
+        (_, "unit_dir") => "systemd 服务配置文件所在目录",
+        (_, "no_enable") => "不设置服务自动启动",
+        (_, "no_start") => "不立即启动服务",
+        (_, "no_systemctl") => "仅操作服务配置文件，不调用 systemctl",
         (_, "config") => "YAML 配置文件路径",
         (_, "socket") => "控制套接字路径",
         (_, "json") => "以 JSON 输出结果",
@@ -115,11 +132,11 @@ fn value_name_zh(path: &str, id: &str) -> Option<&'static str> {
         ("keys remove", "key") => "ID或指纹",
         (_, "key") | (_, "host_key") => "公钥",
         (_, "key_file") | (_, "host_key_file") => "路径或-",
-        (_, "socket") | (_, "config") => "路径",
+        (_, "socket" | "config" | "binary" | "unit_dir") => "路径",
         (_, "lang") => "语言",
         (_, "listen") => "主机:端口",
-        (_, "username") | (_, "user") => "用户名",
-        (_, "label") => "名称",
+        (_, "username" | "run_as") | ("sessions kick" | "targets add", "user") => "用户名",
+        (_, "label" | "name") => "名称",
         (_, "target") | (_, "slug") => "目标标识",
         (_, "host") => "主机",
         (_, "port") => "端口",
@@ -184,7 +201,9 @@ impl Cli {
         args: impl IntoIterator<Item = std::ffi::OsString>,
     ) -> clap::error::Result<Self> {
         let matches = localized(Self::command()).try_get_matches_from(args)?;
-        Self::from_arg_matches(&matches)
+        let mut cli = Self::from_arg_matches(&matches)?;
+        cli.socket_explicit = matches.value_source("socket") != Some(ValueSource::DefaultValue);
+        Ok(cli)
     }
 }
 
@@ -255,13 +274,128 @@ pub(super) enum Action {
     },
     /// Check the config offline and count users, keys, and targets
     Validate(ConfigFile),
+    /// Manage the letmeaccessd systemd service
+    #[command(subcommand)]
+    Service(Service),
 }
 
 #[derive(Args)]
 pub(super) struct ConfigFile {
     /// YAML config file path
-    #[arg(long, default_value = "./letmeaccess.yaml", value_name = "PATH")]
+    #[arg(long, default_value_os_t = crate::config::default_config_path(), value_name = "PATH")]
     pub config: PathBuf,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Service {
+    /// Print the systemd unit without installing
+    Unit(UnitArgs),
+    /// Install and start a systemd service for letmeaccessd
+    Install(InstallArgs),
+    /// Stop and remove the letmeaccessd systemd service
+    Uninstall(UninstallArgs),
+}
+
+#[derive(Args)]
+#[group(multiple = false)]
+pub(super) struct ScopeArgs {
+    /// Use the current user's systemd service
+    #[arg(long)]
+    pub user: bool,
+    /// Use a system-wide systemd service
+    #[arg(long)]
+    pub system: bool,
+}
+
+fn service_name(value: &str) -> Result<String, String> {
+    if value.len() > 64
+        || !value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(t(
+            "Use 1 to 64 ASCII letters, digits, underscores, dots or hyphens, starting with a letter or digit",
+            "请使用 1 至 64 个英文字母、数字、下划线、点或连字符，并以英文字母或数字开头",
+        ).into());
+    }
+    Ok(value.into())
+}
+
+fn listen_address(value: &str) -> Result<String, String> {
+    crate::config::validate_listen(value).map_err(|error| error.to_string())?;
+    Ok(value.into())
+}
+
+fn run_as_user(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.contains(['%', '\\'])
+        || value.contains(char::is_whitespace)
+        || value.contains(char::is_control)
+    {
+        return Err(t("Specify a valid system user", "请指定有效的系统用户").into());
+    }
+    Ok(value.into())
+}
+
+#[derive(Args)]
+pub(super) struct ServiceArgs {
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// Service name without the .service suffix
+    #[arg(long, default_value = "letmeaccess", value_parser = service_name)]
+    pub name: String,
+}
+
+#[derive(Args)]
+pub(super) struct UnitArgs {
+    #[command(flatten)]
+    pub service: ServiceArgs,
+    /// YAML config file path
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// SSH listen address
+    #[arg(long, value_name = "HOST:PORT", value_parser = listen_address)]
+    pub listen: Option<String>,
+    /// Path to the letmeaccessd executable
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// User to run the system service as
+    #[arg(long, value_name = "USER", conflicts_with = "user", value_parser = run_as_user)]
+    pub run_as: Option<String>,
+}
+
+#[derive(Args)]
+pub(super) struct InstallArgs {
+    #[command(flatten)]
+    pub unit: UnitArgs,
+    /// Directory for the systemd unit file
+    #[arg(long, value_name = "PATH")]
+    pub unit_dir: Option<PathBuf>,
+    /// Skip enabling the service at boot or login
+    #[arg(long)]
+    pub no_enable: bool,
+    /// Skip starting the service immediately
+    #[arg(long)]
+    pub no_start: bool,
+    /// Only write the unit file without calling systemctl
+    #[arg(long)]
+    pub no_systemctl: bool,
+}
+
+#[derive(Args)]
+pub(super) struct UninstallArgs {
+    #[command(flatten)]
+    pub service: ServiceArgs,
+    /// Directory for the systemd unit file
+    #[arg(long, value_name = "PATH")]
+    pub unit_dir: Option<PathBuf>,
+    /// Only remove the unit file without calling systemctl
+    #[arg(long)]
+    pub no_systemctl: bool,
 }
 
 #[derive(Args)]

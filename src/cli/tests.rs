@@ -7,8 +7,8 @@ use std::sync::Arc;
 use clap::error::ErrorKind;
 use uuid::Uuid;
 
-use super::args::{Action, Cli, Targets};
-use super::{format, offline};
+use super::args::{Action, Cli, Service, Targets};
+use super::{commands, format, offline, service};
 use crate::config::load_config;
 use crate::i18n::{Locale, t, with_locale};
 use crate::keys::GatewayKeys;
@@ -26,10 +26,31 @@ fn parse(args: &[&str]) -> clap::error::Result<Cli> {
 fn help_uses_the_current_locale() {
     for (locale, heading) in [(Locale::En, "Usage:"), (Locale::Zh, "用法")] {
         with_locale(locale, || {
-            let error = parse(&["--help"]).err().unwrap();
-            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
-            let help = error.to_string();
-            assert!(help.contains(heading), "{help}");
+            for args in [
+                &["--help"][..],
+                &["service", "--help"],
+                &["service", "install", "--help"],
+            ] {
+                let error = parse(args).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+                let help = error.to_string();
+                assert!(help.contains(heading), "{help}");
+                if args.len() == 2 {
+                    assert!(
+                        help.contains(t("Print the systemd unit", "打印生成的 systemd 服务配置")),
+                        "{help}"
+                    );
+                }
+                if args.len() == 3 {
+                    assert!(
+                        help.contains(t(
+                            "Path to the letmeaccessd executable",
+                            "letmeaccessd 可执行文件路径"
+                        )),
+                        "{help}"
+                    );
+                }
+            }
         });
     }
 }
@@ -217,4 +238,182 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
         (1, 1, 1)
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn service_options_validate_scope_name_and_listen() {
+    let cli = parse(&["service", "unit", "--user"]).unwrap();
+    let Action::Service(Service::Unit(unit)) = cli.command else {
+        panic!("expected service unit");
+    };
+    assert!(unit.service.scope.user);
+    assert_eq!(unit.service.name, "letmeaccess");
+    for args in [
+        &["service", "unit", "--user", "--system"][..],
+        &["service", "install", "--system", "--user"],
+        &["service", "uninstall", "--user", "--system"],
+        &["service", "unit", "--run-as", "gateway", "--user"],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+    for name in ["", "../path", "_bad", "a/b", "a b", "中文", &"a".repeat(65)] {
+        assert!(
+            parse(&["service", "unit", "--name", name]).is_err(),
+            "{name}"
+        );
+    }
+    parse(&["service", "unit", "--name", &"a".repeat(64)]).unwrap();
+    parse(&["service", "uninstall", "--name", "9_A.b-c"]).unwrap();
+    assert!(parse(&["service", "install", "--listen", "localhost:0"]).is_err());
+    assert!(
+        parse(&[
+            "service",
+            "unit",
+            "--system",
+            "--run-as",
+            "user\nType=oneshot"
+        ])
+        .is_err()
+    );
+}
+
+fn rendered(args: &[&str]) -> String {
+    let cli = parse(args).unwrap();
+    let Action::Service(Service::Unit(unit)) = cli.command else {
+        panic!("expected service unit");
+    };
+    let socket = cli.socket_explicit.then_some(cli.socket.as_path());
+    let spec = service::UnitSpec::resolve(unit, socket, Some("/units".into()), false).unwrap();
+    service::render_unit(&spec)
+}
+
+#[test]
+fn service_unit_renders_user_and_system_settings() {
+    let user = rendered(&[
+        "service",
+        "unit",
+        "--user",
+        "--binary",
+        "/opt/with spaces/letmeaccessd",
+        "--config",
+        "/etc/percent%/gateway.yaml",
+        "--socket",
+        "/run/letmeaccess/test.sock",
+        "--listen",
+        "localhost:2222",
+    ]);
+    assert!(
+        user.contains(concat!(
+            "ExecStart=\"/opt/with spaces/letmeaccessd\" --config /etc/percent%%/gateway.yaml ",
+            "--socket /run/letmeaccess/test.sock --listen localhost:2222 --init-if-missing\n"
+        )),
+        "{user}"
+    );
+    assert!(user.contains("ExecReload=/bin/kill -HUP $MAINPID\n"));
+    assert!(user.ends_with("WantedBy=default.target\n"));
+    for setting in [
+        "RuntimeDirectory",
+        "ProtectSystem",
+        "ReadWritePaths",
+        "User=",
+    ] {
+        assert!(!user.contains(setting), "{user}");
+    }
+
+    let system = rendered(&[
+        "--socket",
+        "/run/letmeaccess/test.sock",
+        "service",
+        "unit",
+        "--system",
+        "--binary",
+        "/bin/letmeaccessd",
+        "--run-as",
+        "gateway",
+    ]);
+    for line in [
+        "ExecStart=/bin/letmeaccessd --config /etc/letmeaccess/letmeaccess.yaml --socket /run/letmeaccess/test.sock --init-if-missing",
+        "ExecReload=/bin/kill -HUP $MAINPID",
+        "User=gateway",
+        "RuntimeDirectory=letmeaccess",
+        "RuntimeDirectoryMode=0700",
+        "NoNewPrivileges=true",
+        "PrivateTmp=true",
+        "ProtectSystem=strict",
+        "ReadWritePaths=/etc/letmeaccess",
+        "WantedBy=multi-user.target",
+    ] {
+        assert!(system.lines().any(|l| l == line), "{line}\n{system}");
+    }
+    let custom = rendered(&[
+        "service",
+        "unit",
+        "--system",
+        "--binary",
+        r#"/bin/a"b\c$var%d"#,
+        "--config",
+        "/etc/my gateway/x.yaml",
+        "--socket",
+        "/run/letmeaccess2/s.sock",
+    ]);
+    assert!(
+        custom.contains(r#"ExecStart="/bin/a\"b\\c$$var%%d" "#),
+        "{custom}"
+    );
+    assert!(custom.contains(r#"ReadWritePaths="/etc/my gateway" /run/letmeaccess2"#));
+    assert!(!custom.contains("RuntimeDirectory"));
+}
+
+#[test]
+fn service_file_only_install_replaces_and_uninstall_removes_unit() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".cache/agent-work")
+        .join(format!("service-{}", Uuid::new_v4()));
+    let unit = dir.join("example.service");
+    let dir_arg = dir.to_str().unwrap();
+    let install = [
+        "service",
+        "install",
+        "--user",
+        "--name",
+        "example",
+        "--no-systemctl",
+        "--unit-dir",
+        dir_arg,
+        "--binary",
+        "/opt/gateway/letmeaccessd",
+        "--config",
+        "/home/test/x.yaml",
+        "--socket",
+        "/home/test/s.sock",
+    ];
+    for _ in 0..2 {
+        commands::execute(parse(&install).unwrap()).unwrap();
+        assert_eq!(
+            fs::metadata(&unit).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let text = fs::read_to_string(&unit).unwrap();
+        assert!(text.contains("ExecStart=/opt/gateway/letmeaccessd --config /home/test/x.yaml --socket /home/test/s.sock --init-if-missing"));
+        assert!(text.contains("WantedBy=default.target"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    let remove = [
+        "service",
+        "uninstall",
+        "--user",
+        "--name",
+        "example",
+        "--no-systemctl",
+        "--unit-dir",
+        dir_arg,
+    ];
+    commands::execute(parse(&remove).unwrap()).unwrap();
+    assert!(!unit.exists());
+    let error = commands::execute(parse(&remove).unwrap()).unwrap_err();
+    assert!(error.to_string().contains(unit.to_str().unwrap()));
+    fs::remove_dir(dir).unwrap();
 }

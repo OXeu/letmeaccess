@@ -35,12 +35,23 @@ Requires Rust 1.98.1+.
 
 ```sh
 cargo install --locked letmeaccess   # installs `letmeaccess` and `letmeaccessd`
-mkdir -p -m 700 "$HOME/.letmeaccess" && cd "$HOME/.letmeaccess"
 letmeaccess init
-letmeaccessd --config letmeaccess.yaml &
+letmeaccessd &
 ```
 
-To build from a checkout instead: `cargo build --locked --release --bins`, then add `target/release` to your `PATH`.
+The default config is `$HOME/.letmeaccess/letmeaccess.yaml` for regular users and `/etc/letmeaccess/letmeaccess.yaml` for root.
+
+To build from a checkout, run `cargo build --locked --release --bins`, then add `target/release` to your `PATH`.
+
+**Run as a service** (optional)
+
+On systemd hosts, you can replace `letmeaccess init` and `letmeaccessd &` with a single command. The service creates a missing config on first start.
+
+```sh
+letmeaccess service install   # User service when run as a non-root user
+```
+
+Root defaults to a system service. If you use `sudo letmeaccess service install`, run the following `letmeaccess` commands with `sudo` too.
 
 **2. Trust the gateway on your target host**
 
@@ -62,11 +73,12 @@ ssh -p 2222 alice:demo@127.0.0.1
 
 ## Common commands
 
-Global flags include `--json`, `--lang <en|zh>` (`LETMEACCESS_LANG`), and `--socket <path>` (`LETMEACCESS_SOCK`, default `./letmeaccess.sock`).
+Global flags include `--json`, `--lang <en|zh>` (`LETMEACCESS_LANG`), and `--socket <path>` (`LETMEACCESS_SOCK`). The socket defaults to `/run/letmeaccess/letmeaccess.sock` for root. Other users get `$XDG_RUNTIME_DIR/letmeaccess.sock` or, if unset, `$HOME/.letmeaccess/letmeaccess.sock`.
 
 | Task | Command |
 | --- | --- |
 | Gateway status | `letmeaccess status` |
+| Install as systemd service | `letmeaccess service install` |
 | Gateway public key | `letmeaccess gateway-key` |
 | List / add / test / remove targets | `letmeaccess targets list \| add \| test \| remove` |
 | List / add / remove user keys | `letmeaccess keys list \| add \| remove` |

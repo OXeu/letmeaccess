@@ -43,6 +43,12 @@ impl Drop for Directory {
 }
 
 #[test]
+fn default_paths_are_absolute() {
+    assert!(default_socket_path().is_absolute());
+    assert!(default_config_path().is_absolute());
+}
+
+#[test]
 fn minimal_config_and_sample_resolve_paths() {
     let dir = Directory::new();
     let config = dir.load("{}").unwrap();
@@ -50,7 +56,8 @@ fn minimal_config_and_sample_resolve_paths() {
     assert_eq!(config.listen, "127.0.0.1:2222");
     assert_eq!(config.host_key, dir.0.join("keys/ssh-host-ed25519"));
     assert_eq!(config.client_key, dir.0.join("keys/ssh-client-ed25519"));
-    assert_eq!(config.socket, dir.0.join("letmeaccess.sock"));
+    assert_eq!(config.socket, default_socket_path());
+    assert!(config.socket.is_absolute());
     assert_eq!(config.socket_mode, 0o600);
     assert!(config.users.is_empty() && config.targets.is_empty());
 
@@ -59,6 +66,8 @@ fn minimal_config_and_sample_resolve_paths() {
     assert!(sample.contains('#'));
     let config = dir.load(&sample).unwrap();
     assert_eq!(config.listen, "[::1]:2222");
+    assert_eq!(config.host_key, dir.0.join("keys/ssh-host-ed25519"));
+    assert_eq!(config.client_key, dir.0.join("keys/ssh-client-ed25519"));
     assert_eq!(config.socket, dir.0.join(socket));
     assert_eq!(
         serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&sample).unwrap()["version"],

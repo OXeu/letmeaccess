@@ -2,6 +2,8 @@
 
 Schema and rules for `letmeaccess.yaml`. Back to the [README](../README.md).
 
+By default, `letmeaccess init`, `letmeaccess validate`, and `letmeaccessd` use `/etc/letmeaccess/letmeaccess.yaml` for root and `$HOME/.letmeaccess/letmeaccess.yaml` for other users.
+
 ## Example
 
 ```yaml
@@ -9,7 +11,7 @@ version: 1
 listen: 127.0.0.1:2222
 host_key: keys/ssh-host-ed25519      # gateway server key, auto-generated
 client_key: keys/ssh-client-ed25519  # key used to log in to targets, auto-generated
-socket: letmeaccess.sock
+socket: /run/letmeaccess/letmeaccess.sock  # root's default
 socket_mode: "0600"
 users:
   alice:
@@ -25,7 +27,7 @@ targets:
     host_key: ssh-ed25519 AAAA...    # the target's verified host key
 ```
 
-`letmeaccess init` writes a starter file with empty `users` and `targets`.
+`letmeaccess init` writes a starter file with empty `users` and `targets` and the absolute socket path for the current user.
 
 ## Top-level fields
 
@@ -35,12 +37,12 @@ targets:
 | `listen` | `127.0.0.1:2222` | `host:port` or `[::1]:port`. |
 | `host_key` | `keys/ssh-host-ed25519` | Gateway's SSH host private key. |
 | `client_key` | `keys/ssh-client-ed25519` | Private key for logging in to targets. Must be unencrypted. |
-| `socket` | `letmeaccess.sock` | Control socket path. |
+| `socket` | `/run/letmeaccess/letmeaccess.sock` for root, `$XDG_RUNTIME_DIR/letmeaccess.sock` for other users | If `XDG_RUNTIME_DIR` is unset, non-root users default to `$HOME/.letmeaccess/letmeaccess.sock`. |
 | `socket_mode` | `"0600"` | Octal `0000`–`0777`. Other-write is rejected. |
 | `users` | empty | Map of username to `keys`. |
 | `targets` | empty | Map of slug to target. |
 
-- Relative paths resolve from the config file's directory.
+- Relative paths in YAML resolve from the config file's directory, including a relative `socket` path.
 - At startup, `letmeaccessd` automatically generates missing Ed25519 keys in-process. No `ssh-keygen` is needed.
 - Unknown fields and duplicate names are rejected.
 

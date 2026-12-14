@@ -2,6 +2,7 @@ mod args;
 mod commands;
 mod format;
 mod offline;
+mod service;
 
 #[cfg(test)]
 mod tests;

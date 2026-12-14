@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::args::{Action, Cli, Keys, Sessions, Targets};
-use super::{format, offline};
+use super::{format, offline, service};
 use crate::client::{ClientError, GatewayClient};
 use crate::i18n::t;
 use crate::protocol::MAX_FRAME_BYTES;
@@ -74,12 +74,12 @@ fn online<T>(request: impl Future<Output = Result<T, ClientError>>) -> Result<T>
     Ok(runtime.block_on(request)?)
 }
 
-struct Output {
+pub(super) struct Output {
     json: bool,
 }
 
 impl Output {
-    fn show<T: Serialize + ?Sized>(
+    pub(super) fn show<T: Serialize + ?Sized>(
         &self,
         data: &T,
         human: impl FnOnce(&T) -> String,
@@ -235,6 +235,10 @@ pub(super) fn execute(args: Cli) -> Result<ExitCode> {
         Action::Keys(action) => output.keys(&client, action)?,
         Action::Targets(action) => output.targets(&client, action)?,
         Action::Sessions(action) => output.sessions(&client, action)?,
+        Action::Service(action) => {
+            let socket = args.socket_explicit.then_some(client.socket_path());
+            service::execute(action, socket, &output)?;
+        }
         Action::Verify {
             username,
             input,

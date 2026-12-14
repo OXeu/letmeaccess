@@ -274,3 +274,239 @@ async fn reload_applies_valid_yaml_and_preserves_last_valid_authorization_on_err
     verify(&test, "alice.pub", 1).await;
     test.stop(daemon).await;
 }
+
+#[tokio::test]
+async fn system_unit_uses_explicit_paths_and_prints_raw_text() {
+    let test = Fixture::new();
+    let output = run(test.command(env!("CARGO_BIN_EXE_letmeaccess")).args([
+        "service",
+        "unit",
+        "--system",
+        "--binary",
+        "/usr/local/bin/letmeaccessd",
+        "--config",
+        "/etc/x.yaml",
+        "--socket",
+        "/run/x/s.sock",
+    ]))
+    .await;
+    check_code(&output, 0);
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(text.starts_with("[Unit]\n"));
+    assert!(text.contains("ExecStart=/usr/local/bin/letmeaccessd --config /etc/x.yaml --socket /run/x/s.sock --init-if-missing\n"), "{text}");
+    assert!(text.contains("ReadWritePaths=/etc /run/x\n"));
+    assert!(text.ends_with("WantedBy=multi-user.target\n"));
+}
+
+#[tokio::test]
+async fn service_scope_and_socket_environment_control_unit_defaults() {
+    let test = Fixture::new();
+    let preview = |scope| {
+        let mut cmd = test.command(env!("CARGO_BIN_EXE_letmeaccess"));
+        cmd.env("HOME", "/home/example")
+            .env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .env("XDG_CONFIG_HOME", "/home/example/custom")
+            .args([
+                "service",
+                "unit",
+                scope,
+                "--binary",
+                "/bin/letmeaccessd",
+                "--json",
+            ]);
+        cmd
+    };
+    let system = run(&mut preview("--system")).await;
+    check_code(&system, 0);
+    let unit: serde_json::Value = serde_json::from_slice(&system.stdout).unwrap();
+    assert_eq!(unit["scope"], "system");
+    assert_eq!(unit["unit_path"], "/etc/systemd/system/letmeaccess.service");
+    assert!(unit["content"].as_str().unwrap().contains(
+        "--config /etc/letmeaccess/letmeaccess.yaml --socket /run/letmeaccess/letmeaccess.sock "
+    ));
+
+    let user = run(&mut preview("--user")).await;
+    check_code(&user, 0);
+    let unit: serde_json::Value = serde_json::from_slice(&user.stdout).unwrap();
+    assert_eq!(unit["scope"], "user");
+    assert_eq!(unit["service_name"], "letmeaccess");
+    assert_eq!(
+        unit["unit_path"],
+        "/home/example/custom/systemd/user/letmeaccess.service"
+    );
+    assert!(unit["content"].as_str().unwrap().contains(
+        "--config /home/example/.letmeaccess/letmeaccess.yaml --socket /run/user/1000/letmeaccess.sock "
+    ));
+
+    let fallback = run(preview("--user")
+        .env("XDG_RUNTIME_DIR", "relative")
+        .env("XDG_CONFIG_HOME", ""))
+    .await;
+    check_code(&fallback, 0);
+    let unit: serde_json::Value = serde_json::from_slice(&fallback.stdout).unwrap();
+    assert_eq!(
+        unit["unit_path"],
+        "/home/example/.config/systemd/user/letmeaccess.service"
+    );
+    assert!(
+        unit["content"]
+            .as_str()
+            .unwrap()
+            .contains("--socket /home/example/.letmeaccess/letmeaccess.sock ")
+    );
+
+    let overridden = run(preview("--system").env("LETMEACCESS_SOCK", "custom.sock")).await;
+    check_code(&overridden, 0);
+    let unit: serde_json::Value = serde_json::from_slice(&overridden.stdout).unwrap();
+    let path = test.dir.join("custom.sock");
+    assert!(
+        unit["content"]
+            .as_str()
+            .unwrap()
+            .contains(path.to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn install_and_uninstall_user_service_without_systemctl() {
+    let test = Fixture::new();
+    let dir = test.dir.to_str().unwrap();
+    let path = test.dir.join("letmeaccess.service");
+    let binary = env!("CARGO_BIN_EXE_letmeaccessd");
+    let installed: serde_json::Value = test
+        .json(&[
+            "service",
+            "install",
+            "--user",
+            "--no-systemctl",
+            "--unit-dir",
+            dir,
+            "--binary",
+            binary,
+        ])
+        .await;
+    assert_eq!(installed["service_name"], "letmeaccess");
+    assert_eq!(installed["scope"], "user");
+    assert_eq!(installed["unit_path"], path.to_str().unwrap());
+    assert_eq!(installed["binary"], binary);
+    assert_eq!(
+        installed["config_path"],
+        letmeaccess::config::user_config_path().to_str().unwrap()
+    );
+    assert_eq!(installed["socket_path"], test.socket.to_str().unwrap());
+    assert_eq!(installed["enabled"], false);
+    assert_eq!(installed["started"], false);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("WantedBy=default.target")
+    );
+
+    let removed: serde_json::Value = test
+        .json(&[
+            "service",
+            "uninstall",
+            "--user",
+            "--no-systemctl",
+            "--unit-dir",
+            dir,
+        ])
+        .await;
+    assert_eq!(
+        removed,
+        serde_json::json!({
+            "service_name": "letmeaccess", "scope": "user", "unit_path": path,
+        })
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn service_systemctl_order_and_failures() {
+    let test = Fixture::new();
+    let stub = test.dir.join("systemctl");
+    let log = test.dir.join("calls");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+echo "$*" >> calls
+if [ "$2" = disable ] || [ "$2" = "$FAIL_ACTION" ]; then
+    echo "stub failure" >&2
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let command = |action| {
+        let mut cmd = test.cli(&["service", action, "--user", "--unit-dir", ".", "--json"]);
+        cmd.env("PATH", &test.dir).env_remove("FAIL_ACTION");
+        if action == "install" {
+            cmd.args(["--binary", env!("CARGO_BIN_EXE_letmeaccessd")]);
+        }
+        cmd
+    };
+    for (flags, next, enabled, started) in [
+        (
+            &[][..],
+            "--user enable --now letmeaccess.service\n",
+            true,
+            true,
+        ),
+        (
+            &["--no-start"],
+            "--user enable letmeaccess.service\n",
+            true,
+            false,
+        ),
+        (
+            &["--no-enable"],
+            "--user start letmeaccess.service\n",
+            false,
+            true,
+        ),
+        (&["--no-start", "--no-enable"], "", false, false),
+    ] {
+        let output = run(command("install").args(flags)).await;
+        check_code(&output, 0);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["enabled"], enabled);
+        assert_eq!(result["started"], started);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("--user daemon-reload\n{next}")
+        );
+        fs::remove_file(&log).unwrap();
+    }
+    let output = run(command("install").env("FAIL_ACTION", "enable")).await;
+    check_code(&output, 2);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("stub failure") && error.contains("--no-systemctl"),
+        "{error}"
+    );
+    fs::remove_file(&log).unwrap();
+
+    let output = run(&mut command("uninstall")).await;
+    check_code(&output, 0);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "--user disable --now letmeaccess.service\n--user daemon-reload\n"
+    );
+    assert!(!test.dir.join("letmeaccess.service").exists());
+
+    fs::remove_file(stub).unwrap();
+    for (lang, hint) in [("en", "Cannot run systemctl"), ("zh", "无法运行 systemctl")] {
+        let output = run(command("install").args(["--lang", lang])).await;
+        check_code(&output, 2);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(hint) && error.contains("--no-systemctl"),
+            "{error}"
+        );
+    }
+}

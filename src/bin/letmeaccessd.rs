@@ -10,7 +10,7 @@ use clap::{
     error::{ContextKind, ErrorKind},
 };
 use letmeaccess::{
-    config::{default_config, load_config, write_file_atomic},
+    config::{default_config, default_socket_path, load_config, write_file_atomic},
     control::ControlServer,
     gateway::SshGateway,
     i18n::{self, Locale, t},
@@ -39,7 +39,7 @@ struct Args {
         long,
         env = "LETMEACCESS_CONFIG",
         hide_env_values = true,
-        default_value = "letmeaccess.yaml",
+        default_value_os_t = letmeaccess::config::default_config_path(),
         value_name = "PATH"
     )]
     config: PathBuf,
@@ -115,7 +115,7 @@ fn parse_args(raw: Vec<OsString>) -> clap::error::Result<Args> {
 }
 
 fn initialize(path: &Path) -> Result<()> {
-    let config = default_config("127.0.0.1:2222", Path::new("letmeaccess.sock"));
+    let config = default_config("127.0.0.1:2222", &default_socket_path());
     let yaml = serde_yaml_ng::to_string(&config).map_err(|err| {
         anyhow!(tr_fmt!(
             "Cannot generate config file {}. Check the config fields. {err}",

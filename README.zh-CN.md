@@ -35,12 +35,23 @@ ssh -p 2222 alice:demo@gateway
 
 ```sh
 cargo install --locked letmeaccess   # 同时安装 `letmeaccess` 和 `letmeaccessd`
-mkdir -p -m 700 "$HOME/.letmeaccess" && cd "$HOME/.letmeaccess"
 letmeaccess init
-letmeaccessd --config letmeaccess.yaml &
+letmeaccessd &
 ```
 
-也可以在源码目录构建：`cargo build --locked --release --bins`，再把 `target/release` 加入 `PATH`。
+普通用户的默认配置文件为 `$HOME/.letmeaccess/letmeaccess.yaml`，root 用户的为 `/etc/letmeaccess/letmeaccess.yaml`。
+
+也可以在源码目录运行 `cargo build --locked --release --bins`，再把 `target/release` 加入 `PATH`。
+
+**作为服务运行**（可选）
+
+在使用 systemd 的系统上，可用以下命令替换 `letmeaccess init` 和 `letmeaccessd &`。首次启动时，服务会自动创建缺失的配置文件。
+
+```sh
+letmeaccess service install   # 普通用户默认安装为用户服务
+```
+
+root 默认安装为系统服务。如果使用 `sudo letmeaccess service install`，后续的 `letmeaccess` 命令也要加上 `sudo`。
 
 **2. 在目标主机上信任网关**
 
@@ -62,11 +73,12 @@ ssh -p 2222 alice:demo@127.0.0.1
 
 ## 常用命令
 
-全局选项包括 `--json`、`--lang <en|zh>`（`LETMEACCESS_LANG`）和 `--socket <路径>`（`LETMEACCESS_SOCK`，默认 `./letmeaccess.sock`）。
+全局选项包括 `--json`、`--lang <en|zh>`（`LETMEACCESS_LANG`）和 `--socket <路径>`（`LETMEACCESS_SOCK`）。root 用户的默认套接字路径为 `/run/letmeaccess/letmeaccess.sock`。普通用户默认使用 `$XDG_RUNTIME_DIR/letmeaccess.sock`，未设置 `XDG_RUNTIME_DIR` 时使用 `$HOME/.letmeaccess/letmeaccess.sock`。
 
 | 任务 | 命令 |
 | --- | --- |
 | 查看网关状态 | `letmeaccess status` |
+| 安装为 systemd 服务 | `letmeaccess service install` |
 | 查看网关公钥 | `letmeaccess gateway-key` |
 | 列出 / 添加 / 测试 / 移除目标 | `letmeaccess targets list \| add \| test \| remove` |
 | 列出 / 添加 / 移除用户公钥 | `letmeaccess keys list \| add \| remove` |

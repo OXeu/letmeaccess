@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,59 @@ use crate::validation::{
 
 #[cfg(test)]
 mod tests;
+
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/letmeaccess/letmeaccess.yaml";
+pub const SYSTEM_SOCKET_PATH: &str = "/run/letmeaccess/letmeaccess.sock";
+
+pub fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        unsafe { geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn absolute_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+pub fn user_socket_path() -> PathBuf {
+    absolute_env("XDG_RUNTIME_DIR")
+        .or_else(|| absolute_env("HOME").map(|home| home.join(".letmeaccess")))
+        .map(|dir| dir.join("letmeaccess.sock"))
+        .unwrap_or_else(|| SYSTEM_SOCKET_PATH.into())
+}
+
+pub fn user_config_path() -> PathBuf {
+    absolute_env("HOME")
+        .map(|home| home.join(".letmeaccess/letmeaccess.yaml"))
+        .unwrap_or_else(|| SYSTEM_CONFIG_PATH.into())
+}
+
+pub fn default_socket_path() -> PathBuf {
+    if is_root() {
+        SYSTEM_SOCKET_PATH.into()
+    } else {
+        user_socket_path()
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    if is_root() {
+        SYSTEM_CONFIG_PATH.into()
+    } else {
+        user_config_path()
+    }
+}
 
 // 版本只属于磁盘格式，写入时始终使用当前支持的版本。
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,7 +152,7 @@ where
 
 impl Default for YamlConfig {
     fn default() -> Self {
-        default_config("127.0.0.1:2222", Path::new("letmeaccess.sock"))
+        default_config("127.0.0.1:2222", &default_socket_path())
     }
 }
 
@@ -530,13 +583,30 @@ fn save_yaml_atomic(path: &Path, config: &impl Serialize) -> Result<()> {
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {
+    write_file_atomic_with_mode(path, bytes, overwrite, 0o600)
+}
+
+pub(crate) fn write_file_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    mode: u32,
+) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             t("Specify a config file name", "请指定配置文件名"),
         )
     })?;
-    fs::create_dir_all(parent)?;
+    if mode == 0o600 {
+        // The default user config and socket can share this directory.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
     let tmp = parent.join(format!(".letmeaccess-{}.tmp", Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -545,6 +615,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> io::Resu
         .open(&tmp)?;
     let result = (|| {
         file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         if overwrite {
             fs::rename(&tmp, path)
@@ -571,7 +642,7 @@ pub fn sample_config_yaml(listen: &str, socket: &Path) -> String {
         )
     });
     tr_fmt!(
-        "# Paths are relative to the config directory. Missing keys are generated on first startup.\n{yaml}\n\
+        "# Relative paths resolve from the config directory. Missing keys are generated on first startup.\n{yaml}\n\
         # Under users, add keys by username. Each key requires label and public_key.\n\
         # Under targets, set host and the verified host_key for each slug. Defaults are root and port 22.\n",
         "# 相对路径以配置文件所在目录为准。首次启动时自动生成缺失的密钥。\n{yaml}\n\

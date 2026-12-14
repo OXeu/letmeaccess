@@ -56,3 +56,14 @@ async fn one_response_per_request_and_frame_and_state_errors() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn socket_parent_is_created_privately() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".cache/agent-work/letmeaccess-tests")
+        .join(Uuid::new_v4().to_string());
+    let parent = dir.join("runtime");
+    prepare_socket(&parent.join("control.sock")).await.unwrap();
+    assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o700);
+    fs::remove_dir_all(dir).unwrap();
+}
