@@ -1,0 +1,131 @@
+use std::fmt::Write as _;
+
+use crate::i18n::t;
+use crate::protocol::{
+    GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult, TargetView, UserSummary,
+    VerifyResult,
+};
+use crate::tr_fmt;
+
+use super::offline::Summary;
+
+pub(super) fn summary(config: &Summary) -> String {
+    tr_fmt!(
+        "Config valid  {}\n{} users, {} keys, {} targets",
+        "配置有效  {}\n{} 个用户，{} 个公钥，{} 个目标",
+        config.config_path.display(),
+        config.user_count,
+        config.key_count,
+        config.target_count
+    )
+}
+
+pub(super) fn status(view: &StatusView) -> String {
+    tr_fmt!(
+        "letmeaccessd {}  PID {}\nListen       {}\nConfig       {}\nSocket       {}  {}\nClient key   {}\n{} users, {} keys, {} targets, {} active sessions",
+        "letmeaccessd {}  PID {}\n监听地址  {}\n配置文件  {}\n控制套接字  {}  {}\n客户端公钥指纹  {}\n{} 个用户，{} 个公钥，{} 个目标，{} 个当前会话",
+        view.version,
+        view.pid,
+        view.listen,
+        view.config_path,
+        view.socket_path,
+        view.socket_mode,
+        view.gateway_key_fingerprint,
+        view.user_count,
+        view.key_count,
+        view.target_count,
+        view.active_sessions
+    )
+}
+
+pub(super) fn gateway_key(view: &GatewayKeyView) -> String {
+    format!("{}\n{}", view.public_key, view.fingerprint)
+}
+
+pub(super) fn user(view: &UserSummary) -> String {
+    tr_fmt!(
+        "{}  {} keys",
+        "{}  {} 个公钥",
+        view.username,
+        view.key_count
+    )
+}
+
+pub(super) fn key(view: &KeyView) -> String {
+    format!(
+        "{}  {}  {}  {}\n{}",
+        view.username, view.id, view.label, view.fingerprint, view.public_key
+    )
+}
+
+pub(super) fn target(view: &TargetView) -> String {
+    let host = if view.host.contains(':') {
+        format!("[{}]", view.host)
+    } else {
+        view.host.clone()
+    };
+    format!(
+        "{}  {}@{}:{}  {}\n{}",
+        view.slug, view.username, host, view.port, view.host_key_fingerprint, view.host_key
+    )
+}
+
+pub(super) fn test(result: &TargetTestResult) -> String {
+    let mut text = tr_fmt!(
+        "{} ({} ms)",
+        "{}（{} 毫秒）",
+        result.message,
+        result.duration_ms
+    );
+    if let Some(fingerprint) = &result.host_key_fingerprint {
+        write!(text, "\n{fingerprint}").unwrap();
+    }
+    text
+}
+
+pub(super) fn verify(result: &VerifyResult) -> String {
+    let decision = if result.authorized {
+        t("Authorized", "已授权")
+    } else {
+        t("Denied", "拒绝访问")
+    };
+    let mut text = format!("{decision}  {}", result.username);
+    if let Some(target) = &result.target {
+        write!(text, ":{target}").unwrap();
+    }
+    for detail in [&result.key_id, &result.label, &result.fingerprint]
+        .into_iter()
+        .flatten()
+    {
+        write!(text, "  {detail}").unwrap();
+    }
+    if let Some(reason) = &result.reason {
+        write!(text, "\n{reason}").unwrap();
+    }
+    text
+}
+
+pub(super) fn session(view: &SessionView) -> String {
+    let mut text = tr_fmt!(
+        "{}  {}:{}  key ID {}",
+        "{}  {}:{}  公钥 ID {}",
+        view.id,
+        view.username,
+        view.target,
+        view.key_id
+    );
+    if let Some(peer) = &view.peer_addr {
+        write!(text, "  {peer}").unwrap();
+    }
+    text
+}
+
+pub(super) fn kicked(ids: &[String]) -> String {
+    if ids.is_empty() {
+        t("No matching sessions", "没有匹配的会话").to_owned()
+    } else {
+        let count = ids.len();
+        let header = tr_fmt!("Disconnected {count} sessions", "已断开 {count} 个会话");
+        format!("{header}\n{}", ids.join("\n"))
+    }
+}

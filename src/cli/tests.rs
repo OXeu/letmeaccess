@@ -1,0 +1,220 @@
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use clap::error::ErrorKind;
+use uuid::Uuid;
+
+use super::args::{Action, Cli, Targets};
+use super::{format, offline};
+use crate::config::load_config;
+use crate::i18n::{Locale, t, with_locale};
+use crate::keys::GatewayKeys;
+use crate::state::GatewayState;
+
+fn parse(args: &[&str]) -> clap::error::Result<Cli> {
+    Cli::parse_args(
+        std::iter::once("letmeaccess")
+            .chain(args.iter().copied())
+            .map(Into::into),
+    )
+}
+
+#[test]
+fn help_uses_the_current_locale() {
+    for (locale, heading) in [(Locale::En, "Usage:"), (Locale::Zh, "用法")] {
+        with_locale(locale, || {
+            let error = parse(&["--help"]).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+            let help = error.to_string();
+            assert!(help.contains(heading), "{help}");
+        });
+    }
+}
+
+#[test]
+fn aliases_and_global_options_work_after_subcommands() {
+    let args = parse(&[
+        "target",
+        "add",
+        "local",
+        "--host",
+        "localhost",
+        "--host-key-file",
+        "-",
+        "-s",
+        "gateway.sock",
+        "--json",
+    ])
+    .unwrap();
+    assert!(args.json);
+    assert_eq!(args.socket, Path::new("gateway.sock"));
+    let Action::Targets(Targets::Add {
+        port, user, input, ..
+    }) = args.command
+    else {
+        panic!("应解析为添加目标");
+    };
+    assert_eq!(port, 22);
+    assert_eq!(user, "root");
+    assert_eq!(input.host_key_file.as_deref(), Some(Path::new("-")));
+    for args in [
+        &["key", "ls", "dev"][..],
+        &["key", "rm", "dev", "local"],
+        &["check", "dev", "--key-file", "-"],
+        &["session", "ls"],
+        &["session", "kick", "--user", "dev"],
+        &["session", "kick", "--target", "local"],
+    ] {
+        parse(args).unwrap();
+    }
+}
+
+#[test]
+fn key_sources_and_session_selectors_are_required_and_exclusive() {
+    for args in [
+        &["verify", "dev"][..],
+        &["keys", "add", "dev", "--label", "本机"],
+        &["targets", "add", "local", "--host", "localhost"],
+        &["sessions", "kick"],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+    for args in [
+        &["verify", "dev", "--key", "", "--key-file", "-"][..],
+        &[
+            "targets",
+            "add",
+            "local",
+            "--host",
+            "localhost",
+            "--host-key",
+            "",
+            "--host-key-file",
+            "-",
+        ],
+        &["sessions", "kick", "--target", "local", "--user", "dev"],
+    ] {
+        assert_eq!(
+            parse(args).err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
+}
+
+#[test]
+fn invalid_init_options_do_not_create_the_config_directory() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".cache/agent-work")
+        .join(format!("cli-{}", Uuid::new_v4()));
+    let path = dir.join("gateway.yaml");
+    let invalid_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"\xff"));
+    for (socket, listen) in [
+        (Path::new("gateway.sock"), "localhost:0"),
+        (Path::new(""), "localhost:2222"),
+        (Path::new("bad\0socket"), "localhost:2222"),
+        (invalid_utf8, "localhost:2222"),
+    ] {
+        for (locale, hint) in [
+            (Locale::En, "Check the values of --listen and --socket"),
+            (Locale::Zh, "请检查 --listen 和 --socket 的值"),
+        ] {
+            let error =
+                with_locale(locale, || offline::init(&path, socket, listen, true)).unwrap_err();
+            assert!(format!("{error:#}").contains(hint), "{error:#}");
+        }
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test]
+async fn offline_config_preserves_existing_files_and_reports_real_counts() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".cache/agent-work")
+        .join(format!("cli-{}", Uuid::new_v4()));
+    let path = dir.join("gateway.yaml");
+    let socket = Path::new("gateway.sock");
+    let listen = "127.0.0.1:2222";
+    offline::init(&path, socket, listen, false).unwrap();
+    let original = fs::read(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for (locale, hint) in [
+        (
+            Locale::En,
+            "File already exists. Use --config to specify another path or --force to overwrite it",
+        ),
+        (
+            Locale::Zh,
+            "文件已存在。请使用 --config 指定其他路径，或使用 --force 覆盖",
+        ),
+    ] {
+        let duplicate =
+            with_locale(locale, || offline::init(&path, socket, "[::1]:2222", false)).unwrap_err();
+        assert!(format!("{duplicate:#}").contains(hint), "{duplicate:#}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(offline::init(&path, socket, "localhost:0", true).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    offline::init(&path, socket, "[::1]:2222", true).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let loaded = load_config(&path).unwrap();
+    assert_eq!(loaded.listen, "[::1]:2222");
+    assert_eq!(loaded.socket, dir.join(socket));
+    let keys = GatewayKeys::load_or_create(&loaded.host_key, &loaded.client_key)
+        .await
+        .unwrap();
+    let state = GatewayState::new(path.clone(), loaded, Arc::new(keys));
+    let key = state.gateway_key();
+    let denied = state.verify("dev", &key.public_key, None).unwrap();
+    let entry = state
+        .add_key("dev", "本机", &key.public_key, None)
+        .await
+        .unwrap();
+    let target = state
+        .add_target("local", "::1", 22, "root", &key.public_key)
+        .await
+        .unwrap();
+    let allowed = state.verify("dev", &key.public_key, Some("local")).unwrap();
+    for (locale, authorized, rejected, added) in [
+        (Locale::En, "Authorized", "Denied", "Added target"),
+        (Locale::Zh, "已授权", "拒绝访问", "已添加目标"),
+    ] {
+        with_locale(locale, || {
+            assert!(format::verify(&denied).starts_with(rejected));
+            assert_eq!(
+                format::verify(&allowed),
+                format!(
+                    "{authorized}  dev:local  {}  本机  {}",
+                    entry.id, key.fingerprint
+                )
+            );
+            let prefix = t("Added target  ", "已添加目标  ");
+            assert_eq!(
+                format!("{prefix}{}", format::target(&target)),
+                format!(
+                    "{added}  local  root@[::1]:22  {}\n{}",
+                    target.host_key_fingerprint, target.host_key
+                )
+            );
+        });
+    }
+    assert!(format::gateway_key(&key).contains(&key.public_key));
+    let summary = offline::validate(&path).unwrap();
+    assert_eq!(
+        (summary.user_count, summary.key_count, summary.target_count),
+        (1, 1, 1)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

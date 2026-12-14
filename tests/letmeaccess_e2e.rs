@@ -1,0 +1,305 @@
+mod support;
+
+use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
+
+use letmeaccess::protocol::{GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult};
+use russh::{
+    Channel, ChannelId, MethodKind, MethodSet,
+    keys::{PublicKey, load_secret_key},
+    server::{self, Server, Session},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    process::{Child, ChildStdin, Command},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+use support::{DEADLINE, Fixture, check_code, run};
+
+#[derive(Clone)]
+struct Upstream {
+    gateway: PublicKey,
+}
+
+impl Server for Upstream {
+    type Handler = Self;
+
+    fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+impl server::Handler for Upstream {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        username: &str,
+        key: &PublicKey,
+    ) -> Result<server::Auth, Self::Error> {
+        if username == "remote" && key.key_data() == self.gateway.key_data() {
+            Ok(server::Auth::Accept)
+        } else {
+            Ok(server::Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if command != b"whoami" {
+            return session.channel_failure(channel);
+        }
+        session.channel_success(channel)?;
+        session.data(channel, &b"remote\n"[..])?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.data(channel, data.to_vec())
+    }
+}
+
+struct Gateway {
+    test: Fixture,
+    daemon: Child,
+    upstream: JoinHandle<std::io::Result<()>>,
+    port: u16,
+    upstream_port: u16,
+    key: KeyView,
+}
+
+impl Gateway {
+    async fn start() -> Self {
+        let test = Fixture::new();
+        test.init().await;
+        let daemon = test.start().await;
+        let status: StatusView = test.json(&["status"]).await;
+        let port = status.listen.parse::<SocketAddr>().unwrap().port();
+        let client: GatewayKeyView = test.json(&["gateway-key"]).await;
+        let mut server = Upstream {
+            gateway: PublicKey::from_openssh(&client.public_key).unwrap(),
+        };
+        let public = test.keygen("upstream").await;
+        let config = Arc::new(server::Config {
+            keys: vec![load_secret_key(test.dir.join("upstream"), None).unwrap()],
+            methods: MethodSet::from(&[MethodKind::PublicKey][..]),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move { server.run_on_socket(config, &listener).await });
+
+        test.keygen("alice").await;
+        let key = test.add_key().await;
+        let target = test.add_target("demo", upstream_port, &public).await;
+        let probe: TargetTestResult = test.json(&["targets", "test", "demo"]).await;
+        assert!(probe.reachable, "上游 SSH 认证失败，{}", probe.message);
+        assert_eq!(probe.slug, target.slug);
+        assert_eq!(
+            probe.host_key_fingerprint,
+            Some(target.host_key_fingerprint)
+        );
+        Self {
+            test,
+            daemon,
+            upstream,
+            port,
+            upstream_port,
+            key,
+        }
+    }
+
+    fn ssh(&self, login: &str, identity: &str) -> Command {
+        let mut command = self.test.command("ssh");
+        command
+            .env("LC_ALL", "C")
+            .args([
+                "-F",
+                "none",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "GlobalKnownHostsFile=none",
+                "-o",
+                "UserKnownHostsFile=known_hosts",
+                "-o",
+                "ConnectTimeout=5",
+                "-i",
+                identity,
+                "-p",
+            ])
+            .arg(self.port.to_string())
+            .arg(format!("{login}@127.0.0.1"));
+        command
+    }
+
+    async fn assert_denied(&self, login: &str, identity: &str) {
+        let output = run(self.ssh(login, identity).arg("whoami")).await;
+        check_code(&output, 255);
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("Permission denied"),
+            "SSH 未明确拒绝认证，{message}"
+        );
+    }
+
+    async fn shell(&self) -> (Child, ChildStdin, SessionView) {
+        let mut child = self
+            .ssh("alice:demo", "alice")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 保持输入管道打开，避免等待子进程时发送 EOF，导致连接自行结束。
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"session-ready\n").await.unwrap();
+        let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+        timeout(DEADLINE, async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("收到上游回显前 SSH 已断开");
+                if line == "session-ready" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待上游 Shell 回显超时");
+        let sessions: Vec<SessionView> = self.test.json(&["sessions", "list"]).await;
+        let [session] = sessions.as_slice() else {
+            panic!("应只有一个活跃会话")
+        };
+        assert!(!session.id.is_empty());
+        assert_eq!(session.username, "alice");
+        assert_eq!(session.target, "demo");
+        assert_eq!(session.key_id, self.key.id);
+        assert!(child.try_wait().unwrap().is_none());
+        (child, stdin, session.clone())
+    }
+
+    async fn assert_disconnected(&self, mut child: Child) {
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("撤销会话后 SSH 未及时断开")
+            .unwrap();
+        assert!(!status.success(), "长连接应由网关中断");
+        timeout(DEADLINE, async {
+            while !self
+                .test
+                .json::<Vec<SessionView>>(&["sessions", "list"])
+                .await
+                .is_empty()
+            {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("已断开的会话仍在列表中");
+    }
+
+    async fn stop(self) {
+        self.test.stop(self.daemon).await;
+        self.upstream.abort();
+        assert!(self.upstream.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn forwards_exec_and_rejects_unknown_keys_users_targets_and_wrong_host_keys() {
+    let gateway = Gateway::start().await;
+    let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"remote\n");
+    gateway.test.keygen("unknown").await;
+    gateway.assert_denied("alice:demo", "unknown").await;
+    gateway.assert_denied("bob:demo", "alice").await;
+    gateway.assert_denied("alice:missing", "alice").await;
+
+    let wrong = gateway.test.keygen("wrong-host").await;
+    gateway
+        .test
+        .add_target("mismatch", gateway.upstream_port, &wrong)
+        .await;
+    let probe = run(&mut gateway.test.cli(&["targets", "test", "mismatch", "--json"])).await;
+    assert!(!probe.status.success());
+    let result: TargetTestResult = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(result.slug, "mismatch");
+    assert!(!result.reachable);
+    assert!(
+        result.message.to_ascii_lowercase().contains("host key")
+            || result.message.contains("主机公钥"),
+        "{}",
+        result.message
+    );
+    gateway.assert_denied("alice:mismatch", "alice").await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn kick_disconnects_the_selected_session_and_allows_reconnect() {
+    let gateway = Gateway::start().await;
+    let (child, _stdin, session) = gateway.shell().await;
+    let kicked: Vec<String> = gateway.test.json(&["sessions", "kick", &session.id]).await;
+    assert_eq!(kicked, [session.id]);
+    gateway.assert_disconnected(child).await;
+    let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"remote\n");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn removing_the_login_key_disconnects_the_session_and_blocks_reconnect() {
+    let gateway = Gateway::start().await;
+    let (child, _stdin, session) = gateway.shell().await;
+    let removed: KeyView = gateway
+        .test
+        .json(&["keys", "remove", "alice", &session.key_id])
+        .await;
+    assert_eq!(removed, gateway.key);
+    gateway.assert_disconnected(child).await;
+    gateway.assert_denied("alice:demo", "alice").await;
+    gateway.stop().await;
+}
