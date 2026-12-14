@@ -210,9 +210,19 @@ impl UnitSpec {
             .is_some_and(|dir| dir.starts_with("/run/letmeaccess"))
     }
 
+    // systemd creates and chowns /etc/letmeaccess for the service user.
+    fn config_directory(&self) -> bool {
+        self.config_path
+            .parent()
+            .is_some_and(|dir| dir.starts_with("/etc/letmeaccess"))
+    }
+
     // ReadWritePaths entries must exist when systemd sets up the service.
     fn writable_dirs(&self) -> impl Iterator<Item = &Path> {
-        let config = self.config_path.parent();
+        let config = self
+            .config_path
+            .parent()
+            .filter(|_| !self.config_directory());
         let socket = self
             .socket_path
             .parent()
@@ -269,15 +279,19 @@ pub(super) fn render_unit(spec: &UnitSpec) -> String {
             if spec.runtime_directory() {
                 unit.push_str("RuntimeDirectory=letmeaccess\nRuntimeDirectoryMode=0700\n");
             }
-            unit.push_str(
-                "NoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nReadWritePaths=",
-            );
+            if spec.config_directory() {
+                unit.push_str(
+                    "ConfigurationDirectory=letmeaccess\nConfigurationDirectoryMode=0700\n",
+                );
+            }
+            unit.push_str("NoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\n");
             let dirs: Vec<_> = spec
                 .writable_dirs()
                 .map(|dir| quote_unit_word(&dir.to_string_lossy()))
                 .collect();
-            unit.push_str(&dirs.join(" "));
-            unit.push('\n');
+            if !dirs.is_empty() {
+                writeln!(unit, "ReadWritePaths={}", dirs.join(" ")).unwrap();
+            }
             "multi-user.target"
         }
     };
@@ -317,13 +331,47 @@ impl Installed {
                 self.spec.config_path.display()
             ));
         }
+        if file.scope == Scope::System
+            && let Some(user) = &self.spec.run_as
+            && !self.spec.config_directory()
+            && let Some(dir) = self.spec.config_path.parent()
+        {
+            text.push_str(&tr_fmt!(
+                "\nThe service runs as {user}. Make sure it can write {dir}, e.g. sudo install -d -m 0700 -o {user} {dir}",
+                "\n服务将以 {user} 身份运行，请确保它可写入 {dir}，例如 sudo install -d -m 0700 -o {user} {dir}",
+                dir = dir.display()
+            ));
+        }
         text
     }
 }
 
+fn require_root(
+    scope: Scope,
+    unit_dir: &Option<PathBuf>,
+    no_systemctl: bool,
+    installing: bool,
+) -> Result<()> {
+    if scope == Scope::System && !config::is_root() && unit_dir.is_none() && !no_systemctl {
+        bail!(if installing {
+            t(
+                "Installing a system service requires root privileges. Re-run with sudo, or use --user for a user service",
+                "安装系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 安装用户级服务",
+            )
+        } else {
+            t(
+                "Removing a system service requires root privileges. Re-run with sudo, or use --user for a user service",
+                "移除系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 移除用户级服务",
+            )
+        });
+    }
+    Ok(())
+}
+
 fn install(args: InstallArgs, socket: Option<&Path>) -> Result<Installed> {
-    let spec = UnitSpec::resolve(args.unit, socket, args.unit_dir, true)?;
+    let spec = UnitSpec::resolve(args.unit, socket, args.unit_dir.clone(), true)?;
     let scope = spec.file.scope;
+    require_root(scope, &args.unit_dir, args.no_systemctl, true)?;
     if !args.no_systemctl {
         ensure!(
             spec.binary.is_file(),
@@ -385,7 +433,8 @@ fn install(args: InstallArgs, socket: Option<&Path>) -> Result<Installed> {
 }
 
 fn uninstall(args: UninstallArgs) -> Result<UnitFile> {
-    let file = UnitFile::resolve(args.service, args.unit_dir)?;
+    let file = UnitFile::resolve(args.service, args.unit_dir.clone())?;
+    require_root(file.scope, &args.unit_dir, args.no_systemctl, false)?;
     if !args.no_systemctl {
         let _ = file
             .scope

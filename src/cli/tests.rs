@@ -343,11 +343,13 @@ fn service_unit_renders_user_and_system_settings() {
         "NoNewPrivileges=true",
         "PrivateTmp=true",
         "ProtectSystem=strict",
-        "ReadWritePaths=/etc/letmeaccess",
+        "ConfigurationDirectory=letmeaccess",
+        "ConfigurationDirectoryMode=0700",
         "WantedBy=multi-user.target",
     ] {
         assert!(system.lines().any(|l| l == line), "{line}\n{system}");
     }
+    assert!(!system.contains("ReadWritePaths"), "{system}");
     let custom = rendered(&[
         "service",
         "unit",
@@ -365,6 +367,7 @@ fn service_unit_renders_user_and_system_settings() {
     );
     assert!(custom.contains(r#"ReadWritePaths="/etc/my gateway" /run/letmeaccess2"#));
     assert!(!custom.contains("RuntimeDirectory"));
+    assert!(!custom.contains("ConfigurationDirectory"));
 }
 
 #[test]
@@ -391,7 +394,10 @@ fn service_file_only_install_replaces_and_uninstall_removes_unit() {
         "/home/test/s.sock",
     ];
     for _ in 0..2 {
-        commands::execute(parse(&install).unwrap()).unwrap();
+        assert_eq!(
+            commands::execute(parse(&install).unwrap()).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
         assert_eq!(
             fs::metadata(&unit).unwrap().permissions().mode() & 0o777,
             0o644
@@ -411,9 +417,34 @@ fn service_file_only_install_replaces_and_uninstall_removes_unit() {
         "--unit-dir",
         dir_arg,
     ];
-    commands::execute(parse(&remove).unwrap()).unwrap();
+    assert_eq!(
+        commands::execute(parse(&remove).unwrap()).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
     assert!(!unit.exists());
     let error = commands::execute(parse(&remove).unwrap()).unwrap_err();
     assert!(error.to_string().contains(unit.to_str().unwrap()));
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn system_service_changes_without_root_mention_sudo() {
+    if crate::config::is_root() {
+        return;
+    }
+    for args in [
+        &[
+            "service",
+            "install",
+            "--system",
+            "--binary",
+            "/bin/letmeaccessd",
+        ][..],
+        &["service", "uninstall", "--system"],
+    ] {
+        let error = commands::execute(parse(args).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sudo"), "{error}");
+    }
 }

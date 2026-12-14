@@ -7,7 +7,6 @@ license = "MIT"
 rust-version = "1.98.1"
 readme = "README.md"
 repository = "https://github.com/OXeu/letmeaccess"
-homepage = "https://github.com/OXeu/letmeaccess"
 documentation = "https://docs.rs/letmeaccess"
 keywords = ["ssh", "bastion", "gateway", "proxy", "cli"]
 categories = ["command-line-utilities", "network-programming"]

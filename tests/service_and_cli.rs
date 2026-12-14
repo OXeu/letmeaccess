@@ -294,7 +294,7 @@ async fn system_unit_uses_explicit_paths_and_prints_raw_text() {
     let text = std::str::from_utf8(&output.stdout).unwrap();
     assert!(text.starts_with("[Unit]\n"));
     assert!(text.contains("ExecStart=/usr/local/bin/letmeaccessd --config /etc/x.yaml --socket /run/x/s.sock --init-if-missing\n"), "{text}");
-    assert!(text.contains("ReadWritePaths=/etc /run/x\n"));
+    assert!(text.contains("ReadWritePaths=/etc /run/x\n"), "{text}");
     assert!(text.ends_with("WantedBy=multi-user.target\n"));
 }
 
