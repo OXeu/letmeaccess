@@ -2,7 +2,9 @@ mod support;
 
 use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 
-use letmeaccess::protocol::{GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult};
+use letmeaccess::protocol::{
+    AccessGrantView, GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult,
+};
 use russh::{
     Channel, ChannelId, MethodKind, MethodSet,
     keys::{PublicKey, load_secret_key},
@@ -21,6 +23,7 @@ use support::{DEADLINE, Fixture, check_code, run};
 #[derive(Clone)]
 struct Upstream {
     gateway: PublicKey,
+    username: String,
 }
 
 impl Server for Upstream {
@@ -39,7 +42,8 @@ impl server::Handler for Upstream {
         username: &str,
         key: &PublicKey,
     ) -> Result<server::Auth, Self::Error> {
-        if username == "remote" && key.key_data() == self.gateway.key_data() {
+        if matches!(username, "remote" | "ops") && key.key_data() == self.gateway.key_data() {
+            self.username = username.to_owned();
             Ok(server::Auth::Accept)
         } else {
             Ok(server::Auth::reject())
@@ -66,7 +70,7 @@ impl server::Handler for Upstream {
             return session.channel_failure(channel);
         }
         session.channel_success(channel)?;
-        session.data(channel, &b"remote\n"[..])?;
+        session.data(channel, format!("{}\n", self.username).into_bytes())?;
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
         session.close(channel)
@@ -109,6 +113,7 @@ impl Gateway {
         let client: GatewayKeyView = test.json(&["gateway-key"]).await;
         let mut server = Upstream {
             gateway: PublicKey::from_openssh(&client.public_key).unwrap(),
+            username: String::new(),
         };
         let public = test.keygen("upstream").await;
         let config = Arc::new(server::Config {
@@ -182,9 +187,9 @@ impl Gateway {
         );
     }
 
-    async fn shell(&self) -> (Child, ChildStdin, SessionView) {
+    async fn shell(&self, target: &str) -> (Child, ChildStdin, SessionView) {
         let mut child = self
-            .ssh("alice:demo", "alice")
+            .ssh(&format!("alice:{target}"), "alice")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -208,29 +213,28 @@ impl Gateway {
         .await
         .expect("等待上游 Shell 回显超时");
         let sessions: Vec<SessionView> = self.test.json(&["sessions", "list"]).await;
-        let [session] = sessions.as_slice() else {
-            panic!("应只有一个活跃会话")
-        };
+        let session = sessions.iter().find(|s| s.target == target).unwrap();
         assert!(!session.id.is_empty());
         assert_eq!(session.username, "alice");
-        assert_eq!(session.target, "demo");
+        assert_eq!(session.target, target);
         assert_eq!(session.key_id, self.key.id);
         assert!(child.try_wait().unwrap().is_none());
         (child, stdin, session.clone())
     }
 
-    async fn assert_disconnected(&self, mut child: Child) {
+    async fn assert_disconnected(&self, mut child: Child, id: &str) {
         let status = timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("撤销会话后 SSH 未及时断开")
             .unwrap();
         assert!(!status.success(), "长连接应由网关中断");
         timeout(DEADLINE, async {
-            while !self
+            while self
                 .test
                 .json::<Vec<SessionView>>(&["sessions", "list"])
                 .await
-                .is_empty()
+                .iter()
+                .any(|s| s.id == id)
             {
                 sleep(Duration::from_millis(30)).await;
             }
@@ -249,6 +253,8 @@ impl Gateway {
 #[tokio::test]
 async fn forwards_exec_and_rejects_unknown_keys_users_targets_and_wrong_host_keys() {
     let gateway = Gateway::start().await;
+    gateway.assert_denied("alice:demo", "alice").await;
+    gateway.test.grant("demo").await;
     let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
     check_code(&output, 0);
     assert_eq!(output.stdout, b"remote\n");
@@ -273,6 +279,7 @@ async fn forwards_exec_and_rejects_unknown_keys_users_targets_and_wrong_host_key
         "{}",
         result.message
     );
+    gateway.test.grant("mismatch").await;
     gateway.assert_denied("alice:mismatch", "alice").await;
     gateway.stop().await;
 }
@@ -280,10 +287,11 @@ async fn forwards_exec_and_rejects_unknown_keys_users_targets_and_wrong_host_key
 #[tokio::test]
 async fn kick_disconnects_the_selected_session_and_allows_reconnect() {
     let gateway = Gateway::start().await;
-    let (child, _stdin, session) = gateway.shell().await;
+    gateway.test.grant("demo").await;
+    let (child, _stdin, session) = gateway.shell("demo").await;
     let kicked: Vec<String> = gateway.test.json(&["sessions", "kick", &session.id]).await;
-    assert_eq!(kicked, [session.id]);
-    gateway.assert_disconnected(child).await;
+    assert_eq!(kicked, std::slice::from_ref(&session.id));
+    gateway.assert_disconnected(child, &session.id).await;
     let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
     check_code(&output, 0);
     assert_eq!(output.stdout, b"remote\n");
@@ -293,13 +301,69 @@ async fn kick_disconnects_the_selected_session_and_allows_reconnect() {
 #[tokio::test]
 async fn removing_the_login_key_disconnects_the_session_and_blocks_reconnect() {
     let gateway = Gateway::start().await;
-    let (child, _stdin, session) = gateway.shell().await;
+    gateway.test.grant("demo").await;
+    let (child, _stdin, session) = gateway.shell("demo").await;
     let removed: KeyView = gateway
         .test
         .json(&["keys", "remove", "alice", &session.key_id])
         .await;
     assert_eq!(removed, gateway.key);
-    gateway.assert_disconnected(child).await;
+    gateway.assert_disconnected(child, &session.id).await;
     gateway.assert_denied("alice:demo", "alice").await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn wildcard_and_exact_grants_choose_the_upstream_login() {
+    let gateway = Gateway::start().await;
+    let test = &gateway.test;
+    let _: Vec<AccessGrantView> = test
+        .json(&["access", "grant", "alice", "*", "--user", "ops"])
+        .await;
+    let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"ops\n");
+
+    test.grant("demo").await;
+    let output = run(gateway.ssh("alice:demo", "alice").arg("whoami")).await;
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"remote\n");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn changing_and_revoking_a_grant_disconnects_only_affected_ssh_sessions() {
+    let gateway = Gateway::start().await;
+    let test = &gateway.test;
+    let host = std::fs::read_to_string(test.dir.join("upstream.pub")).unwrap();
+    test.add_target("other", gateway.upstream_port, host.trim())
+        .await;
+    let grants: Vec<AccessGrantView> = test
+        .json(&["access", "add", "alice", "demo", "other"])
+        .await;
+    assert_eq!(grants.len(), 2);
+
+    let (mut survivor, mut input, other) = gateway.shell("other").await;
+    let (first, _first_stdin, first_view) = gateway.shell("demo").await;
+    assert_eq!(first_view.remote_username.as_deref(), Some("remote"));
+    let updated: Vec<AccessGrantView> = test
+        .json(&["access", "grant", "alice", "demo", "--user", "ops"])
+        .await;
+    gateway.assert_disconnected(first, &first_view.id).await;
+    let (second, _second_stdin, second_view) = gateway.shell("demo").await;
+    assert_eq!(second_view.remote_username.as_deref(), Some("ops"));
+    let removed: Vec<AccessGrantView> = test.json(&["access", "revoke", "alice", "demo"]).await;
+    assert_eq!(removed, updated);
+    gateway.assert_disconnected(second, &second_view.id).await;
+    gateway.assert_denied("alice:demo", "alice").await;
+
+    let sessions: Vec<SessionView> = test.json(&["sessions", "list"]).await;
+    assert_eq!(sessions, std::slice::from_ref(&other));
+    input.write_all(b"still-connected\n").await.unwrap();
+    let mut lines = BufReader::new(survivor.stdout.as_mut().unwrap()).lines();
+    let reply = timeout(DEADLINE, lines.next_line()).await.unwrap().unwrap();
+    assert_eq!(reply.as_deref(), Some("still-connected"));
+    let _: Vec<AccessGrantView> = test.json(&["access", "revoke", "alice", "other"]).await;
+    gateway.assert_disconnected(survivor, &other.id).await;
     gateway.stop().await;
 }

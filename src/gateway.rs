@@ -173,7 +173,7 @@ impl server::Handler for SshGateway {
             biased;
             _ = self.shutdown.cancelled() => return Ok(Auth::reject()),
             result = upstream::connect_session(
-                self.key.clone(), &resolved.target, Some(guard.token()), Some(guard.session.clone()),
+                self.key.clone(), &resolved.target, &resolved.remote_username, Some(guard.token()), Some(guard.session.clone()),
             ) => result,
         };
         let Ok((guest, fingerprint)) = result else {
@@ -187,6 +187,7 @@ impl server::Handler for SshGateway {
         };
         let slug = resolved.slug.clone();
         let username = resolved.username.clone();
+        let remote_username = resolved.remote_username.clone();
         self.state
             .register_guard(&guard, resolved, self.peer, Some(public_key));
         if self.shutdown.is_cancelled() || guard.token().is_cancelled() {
@@ -207,7 +208,12 @@ impl server::Handler for SshGateway {
             }
             return Ok(Auth::reject());
         }
-        tracing::info!(event = "ssh_connected", username, target = slug);
+        tracing::info!(
+            event = "ssh_connected",
+            username,
+            target = slug,
+            remote_username
+        );
         self.connection = Some(Connection {
             guest: Arc::new(guest),
             banner: Bytes::from(format!(

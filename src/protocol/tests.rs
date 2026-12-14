@@ -18,6 +18,9 @@ fn request_operations_round_trip() {
         json!({"op":"list_keys","username":null}),
         json!({"op":"add_key","username":"dev","label":"开发机","public_key":KEY,"id":"k1"}),
         json!({"op":"remove_key","username":"dev","key":FINGERPRINT}),
+        json!({"op":"list_access","username":null}),
+        json!({"op":"grant_access","username":"dev","targets":["*","local"],"remote_username":"ops"}),
+        json!({"op":"revoke_access","username":"dev","targets":["local"]}),
         json!({"op":"list_targets"}),
         json!({"op":"add_target","slug":"local","host":"::1","port":22,"username":"dev","host_key":KEY}),
         json!({"op":"remove_target","slug":"local"}),
@@ -34,7 +37,44 @@ fn request_operations_round_trip() {
 }
 
 #[test]
+fn older_responses_default_missing_grant_fields() {
+    let user: UserSummary =
+        serde_json::from_value(json!({"username":"dev","key_count":1})).unwrap();
+    assert_eq!(user.target_count, 0);
+    assert!(user.targets.is_empty());
+    let result: VerifyResult =
+        serde_json::from_value(json!({"username":"dev","authorized":true})).unwrap();
+    let session: SessionView = serde_json::from_value(json!({
+        "id":"s1", "username":"dev", "target":"local", "key_id":"k1", "connected_at":1
+    }))
+    .unwrap();
+    assert_eq!(result.remote_username, None);
+    assert_eq!(session.remote_username, None);
+    for value in [
+        serde_json::to_value(result).unwrap(),
+        serde_json::to_value(session).unwrap(),
+    ] {
+        assert!(value.get("remote_username").is_none());
+    }
+}
+
+#[test]
 fn optional_filters_may_be_omitted() {
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"list_access"}"#).unwrap(),
+        Request::ListAccess { username: None }
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(
+            r#"{"op":"grant_access","username":"dev","targets":["*"]}"#
+        )
+        .unwrap(),
+        Request::GrantAccess {
+            username: "dev".into(),
+            targets: vec!["*".into()],
+            remote_username: None
+        }
+    );
     assert_eq!(
         serde_json::from_str::<Request>(r#"{"op":"kick_sessions"}"#).unwrap(),
         Request::KickSessions {
@@ -75,7 +115,10 @@ fn successful_responses_use_a_flat_type_tag_in_data() {
             "key_count":1, "target_count":1, "active_sessions":1, "loaded_at":1
         }),
         json!({"type":"gateway_key","public_key":KEY,"fingerprint":FINGERPRINT,"algorithm":"ssh-ed25519"}),
-        json!({"type":"users","users":[{"username":"dev","key_count":1}]}),
+        json!({"type":"users","users":[{"username":"dev","key_count":1,"target_count":2,
+            "targets":[{"target":"*"},{"target":"local","remote_username":"ops"}]}]}),
+        json!({"type":"access","grants":[{"username":"dev","target":"*"},
+            {"username":"dev","target":"local","remote_username":"ops"}]}),
         json!({"type":"keys","keys":[key]}),
         json!({"type":"key","key":key}),
         json!({"type":"targets","targets":[target]}),
@@ -86,11 +129,11 @@ fn successful_responses_use_a_flat_type_tag_in_data() {
         }),
         json!({
             "type":"verify", "authorized":true, "username":"dev", "target":"local", "key_id":"k1",
-            "label":"开发机", "fingerprint":FINGERPRINT, "reason":null
+            "label":"开发机", "fingerprint":FINGERPRINT, "reason":null, "remote_username":"ops"
         }),
         json!({
             "type":"sessions", "sessions":[{"id":"s1", "username":"dev", "target":"local",
-            "key_id":"k1", "peer_addr":"[::1]:1024", "connected_at":2}]
+            "key_id":"k1", "remote_username":"ops", "peer_addr":"[::1]:1024", "connected_at":2}]
         }),
         json!({"type":"kicked","count":1,"session_ids":["s1"]}),
     ] {

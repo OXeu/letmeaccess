@@ -9,7 +9,9 @@ use std::{
 
 use letmeaccess::{
     config::{KeyConfig, UserConfig, YamlConfig},
-    protocol::{GatewayKeyView, KeyView, StatusView, TargetView, UserSummary, VerifyResult},
+    protocol::{
+        AccessGrantView, GatewayKeyView, KeyView, StatusView, TargetView, UserSummary, VerifyResult,
+    },
 };
 use russh::keys::{HashAlg, PublicKey};
 use tokio::process::Command;
@@ -101,6 +103,7 @@ async fn offline_init_validate_and_unavailable_socket() {
                 public_key: test.keygen("alice").await,
                 created_at: None,
             }],
+            ..UserConfig::default()
         },
     );
     fs::write(&config, serde_yaml_ng::to_string(&yaml).unwrap()).unwrap();
@@ -198,7 +201,9 @@ async fn cli_persists_keys_and_targets_and_distinguishes_verify_exit_codes() {
         users,
         [UserSummary {
             username: "alice".into(),
-            key_count: 1
+            key_count: 1,
+            target_count: 0,
+            targets: vec![],
         }]
     );
 
@@ -213,7 +218,18 @@ async fn cli_persists_keys_and_targets_and_distinguishes_verify_exit_codes() {
     assert_eq!(saved.users["alice"].keys[0].public_key, alice);
     assert_eq!(saved.targets["demo"].host_key, host_key);
 
+    let denied = verify(&test, "alice.pub", 1).await;
+    assert_eq!(denied.remote_username, None);
+    assert_eq!(
+        denied.reason.as_deref(),
+        Some(letmeaccess::i18n::t(
+            "User alice is not authorized to access target demo",
+            "用户 alice 无权访问目标 demo"
+        ))
+    );
+    let grants = test.grant("demo").await;
     let allowed = verify(&test, "alice.pub", 0).await;
+    assert_eq!(allowed.remote_username.as_deref(), Some("remote"));
     assert_eq!(allowed.key_id.as_ref(), Some(&key.id));
     test.keygen("unregistered").await;
     verify(&test, "unregistered.pub", 1).await;
@@ -241,6 +257,17 @@ async fn cli_persists_keys_and_targets_and_distinguishes_verify_exit_codes() {
     let saved: YamlConfig = serde_yaml_ng::from_slice(&fs::read(config).unwrap()).unwrap();
     assert!(saved.users.values().all(|user| user.keys.is_empty()));
     assert!(saved.targets.is_empty());
+    assert_eq!(
+        test.json::<Vec<AccessGrantView>>(&["access", "list", "alice"])
+            .await,
+        grants
+    );
+    assert_eq!(
+        test.json::<Vec<AccessGrantView>>(&["access", "rm", "alice", "demo"])
+            .await,
+        grants
+    );
+    assert!(test.json::<Vec<UserSummary>>(&["users"]).await.is_empty());
     test.stop(daemon).await;
 }
 
@@ -254,6 +281,7 @@ async fn reload_applies_valid_yaml_and_preserves_last_valid_authorization_on_err
     test.add_target("demo", 22, &test.keygen("host").await)
         .await;
     let config = test.dir.join(CONFIG);
+    test.grant("demo").await;
     let mut edited: YamlConfig = serde_yaml_ng::from_slice(&fs::read(&config).unwrap()).unwrap();
     edited.users.get_mut("alice").unwrap().keys[0].public_key = test.keygen("replacement").await;
     fs::write(&config, serde_yaml_ng::to_string(&edited).unwrap()).unwrap();

@@ -27,6 +27,18 @@ pub enum Request {
         username: String,
         key: String,
     },
+    ListAccess {
+        username: Option<String>,
+    },
+    GrantAccess {
+        username: String,
+        targets: Vec<String>,
+        remote_username: Option<String>,
+    },
+    RevokeAccess {
+        username: String,
+        targets: Vec<String>,
+    },
     ListTargets,
     AddTarget {
         slug: String,
@@ -86,6 +98,9 @@ pub enum ResponseData {
     Key {
         key: KeyView,
     },
+    Access {
+        grants: Vec<AccessGrantView>,
+    },
     Targets {
         targets: Vec<TargetView>,
     },
@@ -131,6 +146,25 @@ pub struct GatewayKeyView {
 pub struct UserSummary {
     pub username: String,
     pub key_count: usize,
+    #[serde(default)]
+    pub target_count: usize,
+    #[serde(default)]
+    pub targets: Vec<TargetGrantView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetGrantView {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_username: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessGrantView {
+    pub username: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_username: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +202,8 @@ pub struct VerifyResult {
     pub authorized: bool,
     pub username: String,
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_username: Option<String>,
     pub key_id: Option<String>,
     pub label: Option<String>,
     pub fingerprint: Option<String>,
@@ -179,6 +215,8 @@ pub struct SessionView {
     pub id: String,
     pub username: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_username: Option<String>,
     pub key_id: String,
     pub peer_addr: Option<String>,
     pub connected_at: i64,

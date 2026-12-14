@@ -19,7 +19,7 @@ use crate::{
     protocol::{ErrorCode, Request, Response, ResponseData, read_frame, write_frame},
     state::{GatewayState, StateError},
     tr_fmt,
-    validation::{validate_ssh_username, validate_target_slug},
+    validation::{validate_ssh_username, validate_target_pattern},
 };
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -210,7 +210,7 @@ async fn handle(
         event = "control_request",
         op,
         username = username.filter(|name| validate_ssh_username(name).is_ok()),
-        target = target.filter(|slug| validate_target_slug(slug).is_ok()),
+        target = target.filter(|slug| validate_target_pattern(slug).is_ok()),
         status,
         duration_ms = start.elapsed().as_millis() as u64
     );
@@ -249,6 +249,13 @@ async fn respond(
     }
 }
 
+fn single_target(targets: &[String]) -> Option<&str> {
+    match targets {
+        [target] => Some(target),
+        _ => None,
+    }
+}
+
 fn fields(request: &Request) -> (&'static str, Option<&str>, Option<&str>) {
     match request {
         Request::Status => ("status", None, None),
@@ -258,6 +265,13 @@ fn fields(request: &Request) -> (&'static str, Option<&str>, Option<&str>) {
         Request::ListKeys { username } => ("list_keys", username.as_deref(), None),
         Request::AddKey { username, .. } => ("add_key", Some(username), None),
         Request::RemoveKey { username, .. } => ("remove_key", Some(username), None),
+        Request::ListAccess { username } => ("list_access", username.as_deref(), None),
+        Request::GrantAccess {
+            username, targets, ..
+        } => ("grant_access", Some(username), single_target(targets)),
+        Request::RevokeAccess { username, targets } => {
+            ("revoke_access", Some(username), single_target(targets))
+        }
         Request::ListTargets => ("list_targets", None, None),
         Request::AddTarget { slug, .. } => ("add_target", None, Some(slug)),
         Request::RemoveTarget { slug } => ("remove_target", None, Some(slug)),
@@ -295,6 +309,21 @@ async fn dispatch(state: &GatewayState, request: &Request) -> Result<ResponseDat
         },
         Request::RemoveKey { username, key } => ResponseData::Key {
             key: state.remove_key(username, key).await?,
+        },
+        Request::ListAccess { username } => ResponseData::Access {
+            grants: state.list_access(username.as_deref()),
+        },
+        Request::GrantAccess {
+            username,
+            targets,
+            remote_username,
+        } => ResponseData::Access {
+            grants: state
+                .grant_access(username, targets, remote_username.as_deref())
+                .await?,
+        },
+        Request::RevokeAccess { username, targets } => ResponseData::Access {
+            grants: state.revoke_access(username, targets).await?,
         },
         Request::ListTargets => ResponseData::Targets {
             targets: state.list_targets(),

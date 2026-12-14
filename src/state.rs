@@ -13,8 +13,8 @@ use crate::config::{
 use crate::i18n::t;
 use crate::keys::GatewayKeys;
 use crate::protocol::{
-    ErrorCode, GatewayKeyView, KeyView, StatusView, TargetTestResult, TargetView, UserSummary,
-    VerifyResult,
+    AccessGrantView, ErrorCode, GatewayKeyView, KeyView, StatusView, TargetGrantView,
+    TargetTestResult, TargetView, UserSummary, VerifyResult,
 };
 use crate::{tr_fmt, upstream, validation};
 
@@ -64,6 +64,24 @@ impl StateError {
     }
 }
 
+fn access_targets(username: &str, targets: &[String]) -> Result<Vec<String>, StateError> {
+    validation::validate_ssh_username(username).map_err(StateError::invalid)?;
+    if targets.is_empty() {
+        return Err(StateError::invalid(
+            t("Specify at least one target", "请至少指定一个目标").into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut patterns = Vec::new();
+    for target in targets {
+        validation::validate_target_pattern(target).map_err(StateError::invalid)?;
+        if seen.insert(target) {
+            patterns.push(target.clone());
+        }
+    }
+    Ok(patterns)
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,8 +114,9 @@ impl ConfigSnapshot {
         let key_index = config
             .users
             .iter()
-            .map(|(username, keys)| {
-                let index = keys
+            .map(|(username, user)| {
+                let index = user
+                    .keys
                     .iter()
                     .enumerate()
                     .map(|(i, key)| (key.key_data.clone(), i))
@@ -114,7 +133,7 @@ impl ConfigSnapshot {
 
     fn find_key(&self, username: &str, data: &KeyData) -> Option<&LoadedKey> {
         let index = *self.key_index.get(username)?.get(data)?;
-        self.config.users.get(username)?.get(index)
+        self.config.users.get(username)?.keys.get(index)
     }
 }
 
@@ -175,7 +194,7 @@ impl GatewayState {
             socket_mode: format!("{:04o}", endpoints.socket_mode),
             gateway_key_fingerprint: self.keys.client_fingerprint.clone(),
             user_count: config.users.len(),
-            key_count: config.users.values().map(Vec::len).sum(),
+            key_count: config.users.values().map(|user| user.keys.len()).sum(),
             target_count: config.targets.len(),
             active_sessions,
             loaded_at: snapshot.loaded_at,
@@ -250,9 +269,18 @@ impl GatewayState {
             .config
             .users
             .iter()
-            .map(|(username, keys)| UserSummary {
+            .map(|(username, user)| UserSummary {
                 username: username.clone(),
-                key_count: keys.len(),
+                key_count: user.keys.len(),
+                target_count: user.targets.len(),
+                targets: user
+                    .targets
+                    .iter()
+                    .map(|(target, remote_username)| TargetGrantView {
+                        target: target.clone(),
+                        remote_username: remote_username.clone(),
+                    })
+                    .collect(),
             })
             .collect()
     }
@@ -263,7 +291,7 @@ impl GatewayState {
             .users
             .iter()
             .filter(|(name, _)| username.is_none_or(|user| user == *name))
-            .flat_map(|(_, keys)| keys.iter().map(KeyView::from))
+            .flat_map(|(_, user)| user.keys.iter().map(KeyView::from))
             .collect()
     }
 
@@ -301,7 +329,7 @@ impl GatewayState {
             created_at: Some(now()),
         };
         self.edit(move |config| {
-            let keys = config.users.entry(entry.username.clone()).or_default();
+            let keys = &mut config.users.entry(entry.username.clone()).or_default().keys;
             if keys
                 .iter()
                 .any(|k| k.id == entry.id || k.public_key == entry.public_key)
@@ -334,8 +362,8 @@ impl GatewayState {
                     "未找到用户 {username} 的公钥，请检查用户名、公钥 ID 或指纹"
                 ),
             };
-            let keys = config.users.get_mut(&username).ok_or_else(missing)?;
-            let mut matches = keys
+            let user = config.users.get_mut(&username).ok_or_else(missing)?;
+            let mut matches = user.keys
                 .iter()
                 .enumerate()
                 .filter(|(_, k)| k.id == key || k.fingerprint == key);
@@ -349,11 +377,95 @@ impl GatewayState {
                     ),
                 });
             }
-            let removed = keys.remove(index);
-            if keys.is_empty() {
+            let removed = user.keys.remove(index);
+            if user.is_empty() {
                 config.users.remove(&username);
             }
             Ok(KeyView::from(&removed))
+        })
+        .await
+    }
+
+    pub fn list_access(&self, username: Option<&str>) -> Vec<AccessGrantView> {
+        self.config()
+            .config
+            .users
+            .iter()
+            .filter(|(name, _)| username.is_none_or(|user| user == *name))
+            .flat_map(|(name, user)| {
+                user.targets
+                    .iter()
+                    .map(|(target, remote_username)| AccessGrantView {
+                        username: name.clone(),
+                        target: target.clone(),
+                        remote_username: remote_username.clone(),
+                    })
+            })
+            .collect()
+    }
+
+    pub async fn grant_access(
+        &self,
+        username: &str,
+        targets: &[String],
+        remote_username: Option<&str>,
+    ) -> Result<Vec<AccessGrantView>, StateError> {
+        let targets = access_targets(username, targets)?;
+        let remote_username = remote_username
+            .map(validation::validate_remote_username)
+            .transpose()
+            .map_err(StateError::invalid)?;
+        let username = username.to_owned();
+        self.edit(move |config| {
+            let user = config.users.entry(username.clone()).or_default();
+            let mut grants = Vec::with_capacity(targets.len());
+            for target in targets {
+                user.targets.insert(target.clone(), remote_username.clone());
+                grants.push(AccessGrantView {
+                    username: username.clone(),
+                    target,
+                    remote_username: remote_username.clone(),
+                });
+            }
+            Ok(grants)
+        })
+        .await
+    }
+
+    pub async fn revoke_access(
+        &self,
+        username: &str,
+        targets: &[String],
+    ) -> Result<Vec<AccessGrantView>, StateError> {
+        let targets = access_targets(username, targets)?;
+        let username = username.to_owned();
+        self.edit(move |config| {
+            let user = config.users.get_mut(&username).ok_or_else(|| StateError {
+                code: ErrorCode::NotFound,
+                message: tr_fmt!("User {username} was not found", "未找到用户 {username}"),
+            })?;
+            let mut grants = Vec::with_capacity(targets.len());
+            for target in targets {
+                let remote_username = user.targets.get(&target).ok_or_else(|| StateError {
+                    code: ErrorCode::NotFound,
+                    message: tr_fmt!(
+                        "User {username} has no grant for target {target}",
+                        "用户 {username} 没有目标 {target} 的授权"
+                    ),
+                })?;
+                grants.push(AccessGrantView {
+                    username: username.clone(),
+                    target,
+                    remote_username: remote_username.clone(),
+                });
+            }
+            for grant in &grants {
+                user.targets.remove(&grant.target);
+            }
+            if user.is_empty() {
+                config.users.remove(&username);
+            }
+            Ok(grants)
         })
         .await
     }
@@ -467,25 +579,35 @@ impl GatewayState {
         let snapshot = self.config();
         let config = &snapshot.config;
         let registered = snapshot.find_key(username, key.key.key_data());
-        let reason = if !config.users.contains_key(username) {
-            Some(tr_fmt!(
+        let mut remote_username = None;
+        let reason = match (config.users.get(username), registered, target) {
+            (None, _, _) => Some(tr_fmt!(
                 "User {username} is not registered. Check the username",
                 "未登记用户 {username}，请检查用户名"
-            ))
-        } else if registered.is_none() {
-            Some(tr_fmt!(
+            )),
+            (_, None, _) => Some(tr_fmt!(
                 "This public key is not registered for {username}. Check the key fingerprint",
                 "用户 {username} 未登记此公钥，请检查公钥指纹"
-            ))
-        } else {
-            target
-                .filter(|slug| !config.targets.contains_key(*slug))
-                .map(|slug| StateError::missing_target(slug).message)
+            )),
+            (_, _, None) => None,
+            (Some(user), _, Some(slug)) => match config.targets.get(slug) {
+                None => Some(StateError::missing_target(slug).message),
+                Some(target) => {
+                    remote_username = user.resolve_remote_username(target).map(str::to_owned);
+                    remote_username.is_none().then(|| {
+                        tr_fmt!(
+                            "User {username} is not authorized to access target {slug}",
+                            "用户 {username} 无权访问目标 {slug}"
+                        )
+                    })
+                }
+            },
         };
         Ok(VerifyResult {
             authorized: reason.is_none(),
             username: username.into(),
             target: target.map(str::to_owned),
+            remote_username,
             key_id: registered.map(|k| k.id.clone()),
             label: registered.map(|k| k.label.clone()),
             fingerprint: Some(key.fingerprint),

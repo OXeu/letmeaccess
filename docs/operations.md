@@ -5,9 +5,11 @@ Security model, logging, limits, and troubleshooting. Back to the [README](../RE
 ## Security model
 
 - **Public-key auth only**: password login is disabled.
+- **Target access is denied by default.** For `ssh alice:demo@gateway`, Alice needs a valid key and a grant for `demo` or `"*"` in `users.alice.targets`. Users with no grants cannot reach any target.
+- **Remote account.** The gateway uses `targets.demo.username` unless Alice's grant overrides it, for example with `{ target: demo, username: ops }`. An exact grant takes precedence over `"*"`.
 - **Host-key pinning**: the target must present exactly the configured `host_key`. Certificates are rejected.
 - **Restricted forwarding**: shell/PTY, exec, subsystems (SFTP), and `-L` are relayed. X11 and agent forwarding are rejected.
-- **Instant revocation**: removing or changing a key or target disconnects matching sessions.
+- **Instant revocation.** Revoking access with `letmeaccess access revoke`, changing the remote username, or removing or changing a key or target immediately disconnects only affected sessions. After manual YAML edits, run `letmeaccess reload` or send `SIGHUP` for the same effect.
 - **Least privilege**: config and control socket default to `0600`, key directories to `0700`.
 
 ## Running under systemd
@@ -50,6 +52,6 @@ RUST_LOG=letmeaccess=debug letmeaccessd
 | --- | --- |
 | Cannot reach the control socket | Check that `letmeaccessd` is running. Verify `--socket` or `LETMEACCESS_SOCK` and file permissions. |
 | Target host key mismatch | Confirm the key change with the target's admin, update `host_key`, then `letmeaccess validate && letmeaccess reload`. |
-| Target rejects public-key auth | Check the target `username`. Make sure line 1 of `letmeaccess gateway-key` is in that account's `authorized_keys`. |
-| `ssh alice:demo@...` is rejected | Run `letmeaccess verify alice --key-file alice.pub --target demo` to see the reason. |
+| Permission denied for a valid key | Check `letmeaccess access list <user>`, then run `letmeaccess verify alice --key-file alice.pub --target demo` for the affected user and target. |
+| Target rejects public-key auth | Check the remote username reported by `verify --target`. Make sure line 1 of `letmeaccess gateway-key` is in that account's `authorized_keys`. |
 | Key generation fails at startup | Check that the daemon can write to the key directory. It automatically generates missing Ed25519 keys in-process without `ssh-keygen`. |

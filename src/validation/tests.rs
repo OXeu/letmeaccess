@@ -43,6 +43,21 @@ fn target_slug_reserves_the_login_separator() {
 }
 
 #[test]
+fn target_patterns_allow_only_slugs_and_the_full_wildcard() {
+    assert!(validate_target_pattern("*").is_ok());
+    assert!(validate_target_pattern("demo-1").is_ok());
+    assert!(validate_target_slug("*").is_err());
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            for pattern in ["", "demo*", "**", "A", "a:b"] {
+                let err = validate_target_pattern(pattern).unwrap_err();
+                assert!(err.contains(t("target slug", "目标标识")));
+            }
+        });
+    }
+}
+
+#[test]
 fn host_accepts_only_bare_addresses_and_dns_names() {
     for host in [
         "localhost",

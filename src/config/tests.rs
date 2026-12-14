@@ -116,6 +116,20 @@ fn check_rejected_entries(dir: &Directory) {
             "users: {dev: {keys: [{label: a, public_key: b, unknown: true}]}}",
             "dev",
         ),
+        (
+            "users: {dev: {targets: [demo, {target: demo, username: ops}]}}",
+            "demo",
+        ),
+        ("users: {dev: {targets: ['*', '*']}}", "*"),
+        ("users: {dev: {targets: ['dev*']}}", "dev"),
+        (
+            "users: {dev: {targets: [{target: demo, username: 'a b'}]}}",
+            "dev",
+        ),
+        (
+            "users: {dev: {targets: [{target: demo, user: ops}]}}",
+            "dev",
+        ),
         ("users: {ab: {keys: []}}", "ab"),
         (
             "users: {dev: {keys: [{label: ' ', public_key: ''}]}}",
@@ -152,6 +166,41 @@ fn check_rejected_entries(dir: &Directory) {
         );
         assert!(message.contains(detail), "{message}");
     }
+}
+
+#[test]
+fn user_grants_round_trip_in_canonical_form_without_keys_or_target_definitions() {
+    let dir = Directory::new();
+    let config = dir
+        .load(
+            "
+version: 1
+users:
+  alice:
+    targets: [demo, {target: prod, username: ops}, '*', {target: extra}]
+  bob: {}
+",
+        )
+        .unwrap();
+    let alice = &config.users["alice"];
+    assert!(alice.keys.is_empty());
+    assert_eq!(alice.targets["demo"], None);
+    assert_eq!(alice.targets["prod"].as_deref(), Some("ops"));
+    assert_eq!(alice.targets["*"], None);
+    assert!(config.users["bob"].is_empty());
+    save_loaded_config_atomic(&config.path, &config).unwrap();
+    let saved = fs::read_to_string(&config.path).unwrap();
+    assert_eq!(saved, serde_yaml_ng::to_string(&config.to_yaml()).unwrap());
+    let yaml: serde_json::Value = serde_yaml_ng::from_str(&saved).unwrap();
+    assert_eq!(yaml["version"], 1);
+    assert_eq!(
+        yaml["users"]["alice"]["targets"],
+        serde_json::json!([
+            "*", "demo", "extra", {"target": "prod", "username": "ops"}
+        ])
+    );
+    assert!(yaml["users"]["bob"].get("targets").is_none());
+    assert_eq!(load_config(&config.path).unwrap().users, config.users);
 }
 
 #[tokio::test]
@@ -223,8 +272,8 @@ targets:
 "
     );
     let config = dir.load(&yaml).unwrap();
-    let key = &config.users["dev"][0];
-    assert_eq!(key.id, config.users["ops"][0].id);
+    let key = &config.users["dev"].keys[0];
+    assert_eq!(key.id, config.users["ops"].keys[0].id);
     assert_eq!(key.id.len(), 16);
     assert!(
         key.id
@@ -240,7 +289,7 @@ targets:
     );
     assert_eq!(key.label, "工作");
     assert_eq!(key.created_at, Some(1700000000));
-    assert_eq!(config.users["dev"][1].id, "backup");
+    assert_eq!(config.users["dev"].keys[1].id, "backup");
     let target = &config.targets["local"];
     assert_eq!(target.username, "root");
     assert_eq!(target.port, 22);

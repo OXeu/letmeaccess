@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use letmeaccess::protocol::{KeyView, StatusView, TargetView};
+use letmeaccess::protocol::{AccessGrantView, KeyView, StatusView, TargetView};
 use serde::de::DeserializeOwned;
 use tokio::{
     process::{Child, Command},
@@ -181,6 +181,10 @@ impl Fixture {
             "alice.pub",
         ])
         .await
+    }
+
+    pub async fn grant(&self, target: &str) -> Vec<AccessGrantView> {
+        self.json(&["access", "grant", "alice", target]).await
     }
 
     pub async fn add_target(&self, slug: &str, port: u16, host_key: &str) -> TargetView {

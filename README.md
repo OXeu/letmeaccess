@@ -13,7 +13,7 @@ License: MIT · Rust: 1.98.1+ · Platform: Unix
 
 ```text
 ssh -p 2222 alice:demo@gateway
-  └─▶ letmeaccessd   checks alice's key in YAML
+  └─▶ letmeaccessd   checks alice's key and access to demo
         └─▶ demo.example.org   logs in with the gateway key, verifies the pinned host_key
 ```
 
@@ -21,6 +21,7 @@ ssh -p 2222 alice:demo@gateway
 
 - **Zero database**: one `letmeaccess.yaml` (`0600`), written atomically.
 - **Public-key only**: `user:target` login routing with pinned upstream host keys.
+- **Target access is denied by default.** Grant each user access to specific targets.
 - **Live control**: manage users, keys, targets, and sessions over a `0600` Unix socket (`--json` supported).
 - **Instant revocation**: removing a key or target, or reloading, disconnects affected sessions.
 - **Full SSH relay**: shell/PTY, exec, SFTP, and `-L` forwarding. X11 and agent forwarding are rejected.
@@ -61,13 +62,15 @@ letmeaccess gateway-key | head -n 1
 
 Append that line (`ssh-ed25519 ...`, not the `SHA256:` fingerprint on line 2) to `~/.ssh/authorized_keys` of the target account.
 
-**3. Add a target and a user, then connect**
+**3. Add a target and a user, grant access, then connect**
 
 ```sh
 # demo-host.pub = the target's verified SSH host public key
 letmeaccess targets add demo --host demo.example.org --user remote --host-key-file demo-host.pub
 letmeaccess targets test demo
 letmeaccess keys add alice --label laptop --key-file ~/.ssh/id_ed25519.pub
+letmeaccess access grant alice demo
+# letmeaccess access grant alice demo --user ops   # Optional remote account override
 ssh -p 2222 alice:demo@127.0.0.1
 ```
 
@@ -82,6 +85,7 @@ Global flags include `--json`, `--lang <en|zh>` (`LETMEACCESS_LANG`), and `--soc
 | Gateway public key | `letmeaccess gateway-key` |
 | List / add / test / remove targets | `letmeaccess targets list \| add \| test \| remove` |
 | List / add / remove user keys | `letmeaccess keys list \| add \| remove` |
+| Grant / revoke target access | `letmeaccess access grant alice demo` · `letmeaccess access revoke alice demo` |
 | Check access (exit 0 allow, 1 deny, 2 error) | `letmeaccess verify alice --key-file alice.pub --target demo` |
 | List / kick sessions | `letmeaccess sessions list` · `sessions kick <id>` |
 | Validate, then apply edits | `letmeaccess validate && letmeaccess reload` |

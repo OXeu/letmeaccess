@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde_json::json;
 
-use super::args::{Action, Cli, Keys, Sessions, Targets};
+use super::args::{Access, Action, Cli, Keys, Sessions, Targets};
 use super::{format, offline, service};
 use crate::client::{ClientError, GatewayClient};
 use crate::i18n::t;
@@ -157,6 +157,25 @@ impl Output {
         }
     }
 
+    fn access(&self, client: &GatewayClient, action: Access) -> Result<()> {
+        let grants = match action {
+            Access::List { username } => online(client.list_access(username.as_deref()))?,
+            Access::Grant {
+                username,
+                targets,
+                user,
+            } => online(client.grant_access(&username, &targets, user.as_deref()))?,
+            Access::Revoke { username, targets } => {
+                online(client.revoke_access(&username, &targets))?
+            }
+        };
+        self.list(
+            &grants,
+            t("No access grants", "尚未授予目标访问权限"),
+            format::access,
+        )
+    }
+
     fn targets(&self, client: &GatewayClient, action: Targets) -> Result<()> {
         match action {
             Targets::List => self.list(
@@ -233,6 +252,7 @@ pub(super) fn execute(args: Cli) -> Result<ExitCode> {
             format::user,
         )?,
         Action::Keys(action) => output.keys(&client, action)?,
+        Action::Access(action) => output.access(&client, action)?,
         Action::Targets(action) => output.targets(&client, action)?,
         Action::Sessions(action) => output.sessions(&client, action)?,
         Action::Service(action) => {

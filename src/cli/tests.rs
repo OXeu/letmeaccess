@@ -7,7 +7,7 @@ use std::sync::Arc;
 use clap::error::ErrorKind;
 use uuid::Uuid;
 
-use super::args::{Action, Cli, Service, Targets};
+use super::args::{Access, Action, Cli, Service, Targets};
 use super::{commands, format, offline, service};
 use crate::config::load_config;
 use crate::i18n::{Locale, t, with_locale};
@@ -53,6 +53,63 @@ fn help_uses_the_current_locale() {
             }
         });
     }
+}
+
+#[test]
+fn access_parses_patterns_aliases_and_localized_help() {
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            for (args, detail) in [
+                (
+                    &["access", "--help"][..],
+                    t("Manage user access", "管理用户的目标访问权限"),
+                ),
+                (
+                    &["access", "list", "--help"],
+                    t("List access grants", "列出目标授权"),
+                ),
+                (
+                    &["access", "grant", "--help"],
+                    t("--user <REMOTE_USER>", "--user <远端用户>"),
+                ),
+                (
+                    &["access", "revoke", "--help"],
+                    t("Target slugs or '*'", "目标标识，或使用 '*'"),
+                ),
+            ] {
+                let help = parse(args).err().unwrap();
+                assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+                assert!(help.to_string().contains(detail), "{help}");
+            }
+        });
+    }
+    let parsed = parse(&[
+        "access", "add", "alice", "demo", "*", "--user", "ops", "--json",
+    ])
+    .unwrap();
+    assert!(parsed.json);
+    let Action::Access(Access::Grant {
+        username,
+        targets,
+        user,
+    }) = parsed.command
+    else {
+        panic!("expected access grant");
+    };
+    assert_eq!(username, "alice");
+    assert_eq!(targets, ["demo", "*"]);
+    assert_eq!(user.as_deref(), Some("ops"));
+    parse(&["access", "list"]).unwrap();
+    parse(&["access", "ls", "alice"]).unwrap();
+    parse(&["access", "rm", "alice", "demo", "*"]).unwrap();
+    for action in ["grant", "revoke"] {
+        assert_eq!(
+            parse(&["access", action, "alice"]).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse(&["access", action, "alice", "demo", "bad*"]).is_err());
+    }
+    assert!(parse(&["access", "grant", "alice", "demo", "--user", "a b"]).is_err());
 }
 
 #[test]
@@ -207,6 +264,18 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
         .add_target("local", "::1", 22, "root", &key.public_key)
         .await
         .unwrap();
+    let grants = state
+        .grant_access("dev", &["local".into()], Some("ops"))
+        .await
+        .unwrap();
+    state
+        .grant_access("dev", &["demo".into()], None)
+        .await
+        .unwrap();
+    let public = russh::keys::PublicKey::from_openssh(&key.public_key).unwrap();
+    let login = state.resolve_login("dev:local", &public).unwrap();
+    let _guard = state.register_session(login, None);
+    let session = &state.list_sessions()[0];
     let allowed = state.verify("dev", &key.public_key, Some("local")).unwrap();
     for (locale, authorized, rejected, added) in [
         (Locale::En, "Authorized", "Denied", "Added target"),
@@ -214,10 +283,21 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
     ] {
         with_locale(locale, || {
             assert!(format::verify(&denied).starts_with(rejected));
+            let remote = t(" (as ops)", "（远端用户 ops）");
+            assert_eq!(format::access(&grants[0]), format!("dev  local{remote}"));
+            assert_eq!(format::access(&state.list_access(None)[0]), "dev  demo");
+            assert!(format::session(session).contains(&format!("dev:local{remote}")));
+            assert_eq!(
+                format::user(&state.list_users()[0]),
+                t(
+                    "dev  1 keys  2 targets: demo, local (as ops)",
+                    "dev  1 个公钥  2 个目标：demo、local（远端用户 ops）",
+                )
+            );
             assert_eq!(
                 format::verify(&allowed),
                 format!(
-                    "{authorized}  dev:local  {}  本机  {}",
+                    "{authorized}  dev:local{remote}  {}  本机  {}",
                     entry.id, key.fingerprint
                 )
             );

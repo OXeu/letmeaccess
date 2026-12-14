@@ -7,8 +7,9 @@ use tokio::{io::BufReader, net::UnixStream, time::timeout};
 
 use crate::i18n::t;
 use crate::protocol::{
-    ErrorCode, GatewayKeyView, KeyView, Request, Response, ResponseData, SessionView, StatusView,
-    TargetTestResult, TargetView, UserSummary, VerifyResult, read_frame, write_frame,
+    AccessGrantView, ErrorCode, GatewayKeyView, KeyView, Request, Response, ResponseData,
+    SessionView, StatusView, TargetTestResult, TargetView, UserSummary, VerifyResult, read_frame,
+    write_frame,
 };
 use crate::tr_fmt;
 
@@ -200,6 +201,51 @@ impl GatewayClient {
         )
     }
 
+    pub async fn list_access(
+        &self,
+        username: Option<&str>,
+    ) -> Result<Vec<AccessGrantView>, ClientError> {
+        let request = Request::ListAccess {
+            username: username.map(str::to_owned),
+        };
+        rpc!(
+            self, request, ResponseData::Access { grants } => grants,
+            t("Missing access grants", "未收到目标授权列表")
+        )
+    }
+
+    pub async fn grant_access(
+        &self,
+        username: &str,
+        targets: &[String],
+        remote_username: Option<&str>,
+    ) -> Result<Vec<AccessGrantView>, ClientError> {
+        let request = Request::GrantAccess {
+            username: username.into(),
+            targets: targets.to_vec(),
+            remote_username: remote_username.map(str::to_owned),
+        };
+        rpc!(
+            self, request, ResponseData::Access { grants } => grants,
+            t("The gateway did not return the updated grants", "未收到更新的目标授权")
+        )
+    }
+
+    pub async fn revoke_access(
+        &self,
+        username: &str,
+        targets: &[String],
+    ) -> Result<Vec<AccessGrantView>, ClientError> {
+        let request = Request::RevokeAccess {
+            username: username.into(),
+            targets: targets.to_vec(),
+        };
+        rpc!(
+            self, request, ResponseData::Access { grants } => grants,
+            t("The gateway did not return the revoked grants", "未收到撤销的目标授权")
+        )
+    }
+
     pub async fn list_targets(&self) -> Result<Vec<TargetView>, ClientError> {
         rpc!(
             self, Request::ListTargets, ResponseData::Targets { targets } => targets,
@@ -373,6 +419,14 @@ mod tests {
             client.list_targets().await.unwrap(),
             std::slice::from_ref(&target)
         );
+        let targets = ["local".to_owned()];
+        let granted = client
+            .grant_access("dev", &targets, Some("ops"))
+            .await
+            .unwrap();
+        assert_eq!(granted[0].remote_username.as_deref(), Some("ops"));
+        assert_eq!(client.list_access(Some("dev")).await.unwrap(), granted);
+        assert!(client.list_access(Some("bob")).await.unwrap().is_empty());
         assert!(
             client
                 .verify("dev", &public_key, Some("local"))
@@ -400,6 +454,12 @@ mod tests {
                 .authorized
         );
         assert_eq!(client.remove_target("local").await.unwrap(), target);
+        assert_eq!(client.list_access(None).await.unwrap(), granted);
+        assert_eq!(
+            client.revoke_access("dev", &targets).await.unwrap(),
+            granted
+        );
+        assert!(client.list_users().await.unwrap().is_empty());
         assert!(matches!(
             client.test_target("local").await,
             Err(ClientError::Remote { code: ErrorCode::NotFound, message }) if message.contains("local")

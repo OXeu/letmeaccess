@@ -47,18 +47,18 @@ pub async fn connect_loaded_target(
     target: &LoadedTarget,
     on_disconnect: Option<CancellationToken>,
 ) -> Result<(client::Handle<GuestVerifier>, String)> {
-    connect_session(private_key, target, on_disconnect, None).await
+    connect_session(private_key, target, &target.username, on_disconnect, None).await
 }
 
 pub(crate) async fn connect_session(
     private_key: Arc<PrivateKey>,
     target: &LoadedTarget,
+    username: &str,
     on_disconnect: Option<CancellationToken>,
     session: Option<SessionId>,
 ) -> Result<(client::Handle<GuestVerifier>, String)> {
     let host = target.host.as_str();
     let port = target.port;
-    let username = target.username.as_str();
     let address = tr_fmt!("{host} on port {port}", "主机 {host} 端口 {port}");
     tracing::debug!(event = "ssh_target_connect", host, port, username);
     let connect = async {

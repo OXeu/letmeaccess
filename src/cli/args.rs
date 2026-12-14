@@ -6,7 +6,10 @@ use clap::{
 };
 
 use crate::i18n::{self, Locale, t};
-use crate::validation::{validate_port, validate_ssh_username, validate_target_slug};
+use crate::validation::{
+    validate_port, validate_remote_username, validate_ssh_username, validate_target_pattern,
+    validate_target_slug,
+};
 
 #[derive(Parser)]
 #[command(name = "letmeaccess", about = "Manage the letmeaccess SSH gateway", color = ColorChoice::Never,
@@ -67,7 +70,11 @@ fn about_zh(path: &str) -> Option<&'static str> {
         "status" => "查看网关状态",
         "gateway-key" => "查看网关客户端公钥和指纹，将公钥添加到目标主机的 authorized_keys",
         "reload" => "重新加载网关配置",
-        "users" => "列出用户和公钥数量",
+        "users" => "列出用户、公钥数量和已授权目标",
+        "access" => "管理用户的目标访问权限",
+        "access list" => "列出目标授权，可按用户名筛选",
+        "access grant" => "授予或更新用户的目标访问权限",
+        "access revoke" => "撤销用户的目标访问权限",
         "keys" => "管理用户公钥",
         "keys list" => "列出公钥，可按用户名筛选",
         "keys add" => "为用户添加公钥",
@@ -93,6 +100,8 @@ fn about_zh(path: &str) -> Option<&'static str> {
 
 fn help_zh(path: &str, id: &str) -> Option<&'static str> {
     Some(match (path, id) {
+        ("access grant", "user") => "指定远端登录用户，省略时使用目标的默认用户",
+        ("access grant" | "access revoke", "targets") => "目标标识，或使用 '*' 表示所有目标",
         ("verify", "target") => "同时检查目标",
         ("sessions kick", "target") => "断开目标的全部会话",
         ("sessions kick", "user") => "断开用户的全部会话",
@@ -129,6 +138,8 @@ fn help_zh(path: &str, id: &str) -> Option<&'static str> {
 
 fn value_name_zh(path: &str, id: &str) -> Option<&'static str> {
     Some(match (path, id) {
+        ("access grant", "user") => "远端用户",
+        ("access grant" | "access revoke", "targets") => "目标",
         ("keys remove", "key") => "ID或指纹",
         (_, "key") | (_, "host_key") => "公钥",
         (_, "key_file") | (_, "host_key_file") => "路径或-",
@@ -221,6 +232,11 @@ fn slug(value: &str) -> Result<String, String> {
     Ok(value.into())
 }
 
+fn target_pattern(value: &str) -> Result<String, String> {
+    validate_target_pattern(value)?;
+    Ok(value.into())
+}
+
 fn port(value: &str) -> Result<u16, String> {
     let port = value.parse().map_err(|_| {
         t(
@@ -239,11 +255,14 @@ pub(super) enum Action {
     GatewayKey,
     /// Reload the gateway configuration
     Reload,
-    /// List users and their key counts
+    /// List users, key counts, and granted targets
     Users,
     /// Manage user public keys
     #[command(subcommand, visible_alias = "key")]
     Keys(Keys),
+    /// Manage user access to targets
+    #[command(subcommand)]
+    Access(Access),
     /// Manage upstream targets
     #[command(subcommand, visible_alias = "target")]
     Targets(Targets),
@@ -437,6 +456,37 @@ pub(super) enum Keys {
         username: String,
         #[arg(value_name = "ID|FINGERPRINT")]
         key: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum Access {
+    /// List access grants, optionally for one user
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(value_name = "USERNAME", value_parser = username)]
+        username: Option<String>,
+    },
+    /// Grant or update a user's access to targets
+    #[command(visible_alias = "add")]
+    Grant {
+        #[arg(value_name = "USERNAME", value_parser = username)]
+        username: String,
+        /// Target slugs or '*' for all targets
+        #[arg(value_name = "TARGET", required = true, num_args = 1.., value_parser = target_pattern)]
+        targets: Vec<String>,
+        /// Remote login user (defaults to the target's username)
+        #[arg(long, value_name = "REMOTE_USER", value_parser = validate_remote_username)]
+        user: Option<String>,
+    },
+    /// Revoke a user's access to targets
+    #[command(visible_alias = "rm")]
+    Revoke {
+        #[arg(value_name = "USERNAME", value_parser = username)]
+        username: String,
+        /// Target slugs or '*' for all targets
+        #[arg(value_name = "TARGET", required = true, num_args = 1.., value_parser = target_pattern)]
+        targets: Vec<String>,
     },
 }
 

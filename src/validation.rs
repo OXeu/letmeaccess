@@ -52,6 +52,19 @@ pub fn validate_target_slug(slug: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_target_pattern(pattern: &str) -> Result<(), String> {
+    if pattern == "*" {
+        return Ok(());
+    }
+    validate_target_slug(pattern).map_err(|_| {
+        t(
+            "Use a target slug or '*' for all targets",
+            "请填写目标标识，或使用 '*' 表示所有目标",
+        )
+        .into()
+    })
+}
+
 pub fn validate_host(host: &str) -> Result<String, String> {
     if host.parse::<IpAddr>().is_ok() {
         return Ok(host.to_owned());

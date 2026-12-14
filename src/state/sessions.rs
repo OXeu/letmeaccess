@@ -16,6 +16,7 @@ pub struct ResolvedLogin {
     pub slug: String,
     pub key_id: String,
     pub target: LoadedTarget,
+    pub remote_username: String,
 }
 
 pub(super) type Sessions = Arc<Mutex<HashMap<Uuid, ActiveSession>>>;
@@ -23,6 +24,7 @@ pub(super) type Sessions = Arc<Mutex<HashMap<Uuid, ActiveSession>>>;
 pub(super) struct ActiveSession {
     username: String,
     target: String,
+    remote_username: String,
     key_id: String,
     peer_addr: Option<SocketAddr>,
     connected_at: i64,
@@ -114,21 +116,29 @@ impl ConfigSnapshot {
         self.config
             .users
             .get(username)?
+            .keys
             .iter()
             .find(|key| key.id == id)
+    }
+
+    fn authorized_target(&self, username: &str, slug: &str) -> Option<(&LoadedTarget, &str)> {
+        let target = self.config.targets.get(slug)?;
+        let user = self.config.users.get(username)?;
+        Some((target, user.resolve_remote_username(target)?))
     }
 
     fn authorized_login(
         &self,
         login: &str,
         public_key: &PublicKey,
-    ) -> Option<(&LoadedKey, &LoadedTarget)> {
+    ) -> Option<(&LoadedKey, &LoadedTarget, &str)> {
         let (username, slug) = login.split_once(':')?;
         if username.is_empty() || slug.is_empty() || slug.contains(':') {
             return None;
         }
         let key = self.find_key(username, public_key.key_data())?;
-        Some((key, self.config.targets.get(slug)?))
+        let (target, remote_username) = self.authorized_target(username, slug)?;
+        Some((key, target, remote_username))
     }
 }
 
@@ -139,8 +149,12 @@ pub(super) fn revoke_changed(
 ) -> Vec<server::Handle> {
     let mut handles = Vec::new();
     sessions.retain(|_, session| {
-        let unchanged = current.config.targets.get(&session.target)
-            == next.config.targets.get(&session.target)
+        let unchanged = next
+            .authorized_target(&session.username, &session.target)
+            .is_some_and(|(target, remote_username)| {
+                current.config.targets.get(&session.target) == Some(target)
+                    && remote_username == session.remote_username
+            })
             && current
                 .key_by_id(&session.username, &session.key_id)
                 .and_then(|key| next.find_key(&session.username, &key.key_data))
@@ -160,12 +174,13 @@ impl GatewayState {
 
     pub fn resolve_login(&self, login: &str, public_key: &PublicKey) -> Option<ResolvedLogin> {
         let snapshot = self.config();
-        let (key, target) = snapshot.authorized_login(login, public_key)?;
+        let (key, target, remote_username) = snapshot.authorized_login(login, public_key)?;
         Some(ResolvedLogin {
             username: key.username.clone(),
             slug: target.slug.clone(),
             key_id: key.id.clone(),
             target: target.clone(),
+            remote_username: remote_username.to_owned(),
         })
     }
 
@@ -212,7 +227,8 @@ impl GatewayState {
             None => snapshot.key_by_id(&login.username, &login.key_id),
         };
         if registered.is_none_or(|key| key.id != login.key_id)
-            || snapshot.config.targets.get(&login.slug) != Some(&login.target)
+            || snapshot.authorized_target(&login.username, &login.slug)
+                != Some((&login.target, login.remote_username.as_str()))
         {
             guard.token.cancel();
             return;
@@ -220,6 +236,7 @@ impl GatewayState {
         let session = ActiveSession {
             username: login.username,
             target: login.slug,
+            remote_username: login.remote_username,
             key_id: login.key_id,
             peer_addr,
             connected_at: now(),
@@ -242,6 +259,7 @@ impl GatewayState {
                 id: id.to_string(),
                 username: session.username.clone(),
                 target: session.target.clone(),
+                remote_username: Some(session.remote_username.clone()),
                 key_id: session.key_id.clone(),
                 peer_addr: session.peer_addr.map(|addr| addr.to_string()),
                 connected_at: session.connected_at,

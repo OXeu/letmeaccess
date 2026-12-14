@@ -19,6 +19,10 @@ users:
       - id: key-1a2b3c4d5e6f         # optional
         label: laptop
         public_key: ssh-ed25519 AAAA...
+    targets:
+      - demo                         # use demo's configured username
+      - { target: prod, username: ops }
+      # - "*"                        # grant all targets
 targets:
   demo:
     host: demo.example.org
@@ -39,12 +43,25 @@ targets:
 | `client_key` | `keys/ssh-client-ed25519` | Private key for logging in to targets. Must be unencrypted. |
 | `socket` | `/run/letmeaccess/letmeaccess.sock` for root, `$XDG_RUNTIME_DIR/letmeaccess.sock` for other users | If `XDG_RUNTIME_DIR` is unset, non-root users default to `$HOME/.letmeaccess/letmeaccess.sock`. |
 | `socket_mode` | `"0600"` | Octal `0000`–`0777`. Other-write is rejected. |
-| `users` | empty | Map of username to `keys`. |
+| `users` | empty | Maps each gateway username to its keys and target grants. |
 | `targets` | empty | Map of slug to target. |
 
 - Relative paths in YAML resolve from the config file's directory, including a relative `socket` path.
 - At startup, `letmeaccessd` automatically generates missing Ed25519 keys in-process. No `ssh-keygen` is needed.
 - Unknown fields and duplicate names are rejected.
+
+## User keys and target grants
+
+Both lists are optional and default to `[]`.
+
+| Field | Meaning |
+| --- | --- |
+| `users.<name>.keys` | Public keys that authenticate the user. |
+| `users.<name>.targets` | Targets the user may access. An empty list denies access to every target, even with a valid key. |
+
+Each grant can be a slug such as `demo`, the quoted wildcard `"*"` for all targets, or an object such as `{ target: prod, username: ops }`. The object overrides the remote login account for this user on that target. An exact match takes precedence over `"*"`. Without an override, the gateway uses `targets.<slug>.username`.
+
+You can grant access before defining a target, as with `prod` above. `letmeaccess targets remove` leaves grants in place, so they apply again if you reuse the slug. The CLI keeps a user entry as long as it has any keys or grants.
 
 ## Validation rules
 
@@ -53,10 +70,11 @@ targets:
 | Username | 3–40 chars, starts with a letter, then letters, digits, `.`, `_`, `-`. |
 | Key `label` | 1–80 chars, no control characters. |
 | Key `id` | Optional, non-empty, unique per user. Default `key-` plus 12 hex chars of the fingerprint. |
+| User target grant | Use a valid target slug or `"*"`. The target need not exist yet. Duplicate targets for the same user are rejected, even across shorthand and object forms. |
 | Target slug | 1–63 chars, lowercase letters or digits at both ends, `-`, `_`, `.` allowed inside. |
 | Target `host` | Domain name or IP address. No scheme, port, path, or spaces. |
 | Target `port` | 1–65535. |
-| Target `username` | 1–64 chars, no whitespace or control characters. |
+| Target `username` or grant override | 1–64 chars, no whitespace or control characters. |
 | `public_key`, `host_key` | One-line OpenSSH public key. Comments are dropped. |
 
 ## Editing and reloading
@@ -66,6 +84,6 @@ letmeaccess validate && letmeaccess reload   # or: kill -HUP <pid>
 ```
 
 - **Safe**: an invalid file is rejected and the previous config stays active.
-- **Atomic**: CLI changes (`keys`, `targets`) are saved as a `0600` file via rename.
-- **Revocation**: sessions whose key or target changed are disconnected on reload.
+- **Atomic writes.** The CLI saves `keys`, `access`, and `targets` changes by renaming a `0600` file.
+- **Revocation.** Reloading immediately disconnects only sessions affected by key or target changes, loss of access, or a change in remote username.
 - **Restart needed**: changes to `listen`, `host_key`, `client_key`, `socket`, or `socket_mode` apply only after restarting `letmeaccessd`.

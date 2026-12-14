@@ -13,7 +13,7 @@
 
 ```text
 ssh -p 2222 alice:demo@gateway
-  └─▶ letmeaccessd   在 YAML 中校验 alice 的公钥
+  └─▶ letmeaccessd   校验 alice 的公钥和对 demo 的访问权限
         └─▶ demo.example.org   用网关密钥登录，并校验固定的 host_key
 ```
 
@@ -21,6 +21,7 @@ ssh -p 2222 alice:demo@gateway
 
 - **无需数据库**：单个 `letmeaccess.yaml`（`0600`），原子写入。
 - **仅公钥鉴权**：按 `用户名:目标` 路由登录，固定上游主机公钥。
+- **默认拒绝访问**。每个用户只能访问明确授权的目标。
 - **实时管理**：通过 `0600` Unix 套接字管理用户、公钥、目标和会话（支持 `--json`）。
 - **即时撤销**：移除公钥或目标、重载配置后，受影响的会话立即断开。
 - **完整 SSH 转发**：支持 shell/PTY、exec、SFTP 和 `-L` 端口转发，拒绝 X11 与 agent 转发。
@@ -61,13 +62,15 @@ letmeaccess gateway-key | head -n 1
 
 将这一行（第一行公钥 `ssh-ed25519 ...`，不是第二行的 `SHA256:` 指纹）追加到目标账户的 `~/.ssh/authorized_keys`。
 
-**3. 添加目标和用户，然后连接**
+**3. 添加目标和用户，授权后连接**
 
 ```sh
 # demo-host.pub 是已核实的目标主机公钥
 letmeaccess targets add demo --host demo.example.org --user remote --host-key-file demo-host.pub
 letmeaccess targets test demo
 letmeaccess keys add alice --label 笔记本 --key-file ~/.ssh/id_ed25519.pub
+letmeaccess access grant alice demo
+# letmeaccess access grant alice demo --user ops   # 可选，指定远程登录账户
 ssh -p 2222 alice:demo@127.0.0.1
 ```
 
@@ -82,6 +85,7 @@ ssh -p 2222 alice:demo@127.0.0.1
 | 查看网关公钥 | `letmeaccess gateway-key` |
 | 列出 / 添加 / 测试 / 移除目标 | `letmeaccess targets list \| add \| test \| remove` |
 | 列出 / 添加 / 移除用户公钥 | `letmeaccess keys list \| add \| remove` |
+| 授予 / 撤销目标访问权限 | `letmeaccess access grant alice demo` · `letmeaccess access revoke alice demo` |
 | 核验授权（退出码 0 允许，1 拒绝，2 出错） | `letmeaccess verify alice --key-file alice.pub --target demo` |
 | 列出 / 断开会话 | `letmeaccess sessions list` · `sessions kick <会话ID>` |
 | 校验并应用修改 | `letmeaccess validate && letmeaccess reload` |

@@ -74,19 +74,43 @@ These talk to `letmeaccessd` over the control socket.
 | `status` | | Version, listen address, counts, active sessions. |
 | `gateway-key` | | Gateway public key (line 1) and fingerprint (line 2). |
 | `reload` | | Re-read the YAML. An invalid file keeps the old config. |
-| `users` | | Users and their key counts. |
+| `users` | | Lists each user's key count and target grants. JSON includes `target_count` and `targets` per user. |
 | `keys list [user]` | `key ls` | List keys, optionally for one user. |
 | `keys add <user> --label <name> (--key <pubkey> \| --key-file <path\|->) [--id <id>]` | | `--id` is auto-generated if omitted. |
 | `keys remove <user> <id-or-fingerprint>` | `key rm` | |
 | `targets list` | `target ls` | |
 | `targets add <slug> --host <host> [--port <n>] [--user <name>] (--host-key <pubkey> \| --host-key-file <path\|->)` | | Defaults: port `22`, user `root`. |
-| `targets remove <slug>` | `target rm` | |
+| `targets remove <slug>` | `target rm` | Leaves user grants intact. |
 | `targets test <slug>` | | Logs in to the target with the gateway key. |
-| `verify <user> (--key <pubkey> \| --key-file <path\|->) [--target <slug>]` | `check` | Dry-run of an access decision. |
-| `sessions list` | `session ls` | |
+| `verify <user> (--key <pubkey> \| --key-file <path\|->) [--target <slug>]` | `check` | Checks the key. With `--target`, also checks the grant (exit `1` if denied) and reports the remote username (`remote_username` in JSON). |
+| `sessions list` | `session ls` | Shows the remote username for each session (`remote_username` in JSON). |
 | `sessions kick (<session-id> \| --user <user> \| --target <slug>)` | | Disconnects matching sessions. |
 
 `-` as a file path reads a one-line OpenSSH public key from stdin.
+
+### `access` commands
+
+Target access is denied by default. A registered key alone grants no access.
+
+| Command | Alias | Notes |
+| --- | --- | --- |
+| `letmeaccess access list [user]` | `access ls` | Lists grants for all users or one user. |
+| `letmeaccess access grant <user> <target>... [--user <remote-user>]` | `access add` | Creates the user if needed. Re-granting updates the remote username override. |
+| `letmeaccess access revoke <user> <target>...` | `access rm` | Fails if the user does not exist or any listed grant is missing. |
+
+Quote `'*'` in the shell to grant all targets. An exact grant takes precedence over `'*'`. If you revoke the exact grant while `'*'` remains, the wildcard still allows access.
+
+`--user` overrides the remote login account for the specified targets. Without an override, the gateway uses the target's configured username.
+
+```sh
+letmeaccess access grant alice demo staging
+letmeaccess access grant alice prod --user ops
+letmeaccess access revoke alice staging
+```
+
+Revoking access or changing the effective remote username immediately disconnects only affected sessions.
+
+With `--json`, each grant in `users` or `access list` includes `target` and, if set, the `remote_username` override. In `verify --target` and `sessions list`, `remote_username` is the effective login account.
 
 ## Exit codes
 

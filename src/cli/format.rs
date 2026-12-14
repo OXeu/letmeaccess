@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 use crate::i18n::t;
 use crate::protocol::{
-    GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult, TargetView, UserSummary,
-    VerifyResult,
+    AccessGrantView, GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult,
+    TargetView, UserSummary, VerifyResult,
 };
 use crate::tr_fmt;
 
@@ -42,13 +42,41 @@ pub(super) fn gateway_key(view: &GatewayKeyView) -> String {
     format!("{}\n{}", view.public_key, view.fingerprint)
 }
 
-pub(super) fn user(view: &UserSummary) -> String {
-    tr_fmt!(
-        "{}  {} keys",
-        "{}  {} 个公钥",
+fn login_target(target: &str, remote_username: Option<&str>) -> String {
+    match remote_username {
+        Some(user) => tr_fmt!("{target} (as {user})", "{target}（远端用户 {user}）"),
+        None => target.to_owned(),
+    }
+}
+
+pub(super) fn access(view: &AccessGrantView) -> String {
+    format!(
+        "{}  {}",
         view.username,
-        view.key_count
+        login_target(&view.target, view.remote_username.as_deref())
     )
+}
+
+pub(super) fn user(view: &UserSummary) -> String {
+    let mut text = tr_fmt!(
+        "{}  {} keys  {} targets",
+        "{}  {} 个公钥  {} 个目标",
+        view.username,
+        view.key_count,
+        view.target_count
+    );
+    for (i, grant) in view.targets.iter().enumerate() {
+        text.push_str(if i == 0 {
+            t(": ", "：")
+        } else {
+            t(", ", "、")
+        });
+        text.push_str(&login_target(
+            &grant.target,
+            grant.remote_username.as_deref(),
+        ));
+    }
+    text
 }
 
 pub(super) fn key(view: &KeyView) -> String {
@@ -91,7 +119,12 @@ pub(super) fn verify(result: &VerifyResult) -> String {
     };
     let mut text = format!("{decision}  {}", result.username);
     if let Some(target) = &result.target {
-        write!(text, ":{target}").unwrap();
+        write!(
+            text,
+            ":{}",
+            login_target(target, result.remote_username.as_deref())
+        )
+        .unwrap();
     }
     for detail in [&result.key_id, &result.label, &result.fingerprint]
         .into_iter()
@@ -111,7 +144,7 @@ pub(super) fn session(view: &SessionView) -> String {
         "{}  {}:{}  公钥 ID {}",
         view.id,
         view.username,
-        view.target,
+        login_target(&view.target, view.remote_username.as_deref()),
         view.key_id
     );
     if let Some(peer) = &view.peer_addr {

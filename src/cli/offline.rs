@@ -20,7 +20,7 @@ pub(super) fn validate(path: &Path) -> Result<Summary> {
     Ok(Summary {
         config_path: config.path,
         user_count: config.users.len(),
-        key_count: config.users.values().map(Vec::len).sum(),
+        key_count: config.users.values().map(|user| user.keys.len()).sum(),
         target_count: config.targets.len(),
     })
 }

@@ -15,6 +15,32 @@ async fn exchange(state: &GatewayState, request: &[u8]) -> Response {
     response
 }
 
+#[test]
+fn access_audit_fields_include_only_single_patterns() {
+    let username = "alice".to_owned();
+    assert_eq!(
+        fields(&Request::ListAccess {
+            username: Some(username.clone())
+        }),
+        ("list_access", Some("alice"), None)
+    );
+    assert_eq!(
+        fields(&Request::GrantAccess {
+            username: username.clone(),
+            targets: vec!["*".into()],
+            remote_username: None,
+        }),
+        ("grant_access", Some("alice"), Some("*"))
+    );
+    assert_eq!(
+        fields(&Request::RevokeAccess {
+            username,
+            targets: vec!["demo".into(), "prod".into()],
+        }),
+        ("revoke_access", Some("alice"), None)
+    );
+}
+
 #[tokio::test]
 async fn one_response_per_request_and_frame_and_state_errors() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,6 +70,35 @@ async fn one_response_per_request_and_frame_and_state_errors() {
             ..
         }
     ));
+    assert!(matches!(
+        exchange(
+            &state,
+            b"{\"op\":\"grant_access\",\"username\":\"alice\",\"targets\":[]}\n"
+        )
+        .await,
+        Response::Err {
+            code: ErrorCode::InvalidInput,
+            ..
+        }
+    ));
+    let granted = exchange(&state, b"{\"op\":\"grant_access\",\"username\":\"alice\",\"targets\":[\"*\",\"demo\"],\"remote_username\":\"ops\"}\n").await;
+    assert!(
+        matches!(&granted, Response::Ok { data: ResponseData::Access { grants } }
+        if grants.len() == 2 && grants[0].target == "*" && grants[1].remote_username.as_deref() == Some("ops"))
+    );
+    assert_eq!(
+        exchange(&state, b"{\"op\":\"list_access\",\"username\":\"alice\"}\n").await,
+        granted
+    );
+    assert_eq!(
+        exchange(
+            &state,
+            b"{\"op\":\"revoke_access\",\"username\":\"alice\",\"targets\":[\"*\",\"demo\"]}\n"
+        )
+        .await,
+        granted
+    );
+    assert!(state.list_users().is_empty());
     let oversized = vec![b'x'; crate::protocol::MAX_FRAME_BYTES + 1];
     for request in [b"{\n".as_slice(), b"{\"op\":\"status\"}", &oversized] {
         assert!(matches!(

@@ -19,7 +19,7 @@ use crate::i18n::t;
 use crate::tr_fmt;
 use crate::validation::{
     normalize_public_key, parse_socket_mode, validate_host, validate_label, validate_port,
-    validate_remote_username, validate_ssh_username, validate_target_slug,
+    validate_remote_username, validate_ssh_username, validate_target_pattern, validate_target_slug,
 };
 
 #[cfg(test)]
@@ -156,10 +156,24 @@ impl Default for YamlConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
+    #[serde(default)]
     pub keys: Vec<KeyConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<TargetGrantConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TargetGrantConfig {
+    Target(String),
+    Detailed {
+        target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,8 +214,43 @@ pub struct LoadedConfig {
     pub client_key: PathBuf,
     pub socket: PathBuf,
     pub socket_mode: u32,
-    pub users: BTreeMap<String, Vec<LoadedKey>>,
+    pub users: BTreeMap<String, LoadedUser>,
     pub targets: BTreeMap<String, LoadedTarget>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedUser {
+    pub keys: Vec<LoadedKey>,
+    pub targets: BTreeMap<String, Option<String>>,
+}
+
+impl LoadedUser {
+    /// An exact grant without an override selects the target's own username,
+    /// even if the wildcard grant specifies a different one.
+    pub fn resolve_remote_username<'a>(&'a self, target: &'a LoadedTarget) -> Option<&'a str> {
+        let grant = self
+            .targets
+            .get(&target.slug)
+            .or_else(|| self.targets.get("*"))?;
+        Some(grant.as_deref().unwrap_or(&target.username))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.targets.is_empty()
+    }
+
+    fn yaml_targets(&self) -> Vec<TargetGrantConfig> {
+        self.targets
+            .iter()
+            .map(|(target, username)| match username {
+                None => TargetGrantConfig::Target(target.clone()),
+                Some(_) => TargetGrantConfig::Detailed {
+                    target: target.clone(),
+                    username: username.clone(),
+                },
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,8 +295,9 @@ impl LoadedConfig {
         let users = self
             .users
             .iter()
-            .map(|(name, keys)| {
-                let keys = keys
+            .map(|(name, user)| {
+                let keys = user
+                    .keys
                     .iter()
                     .map(|key| KeyConfig {
                         id: Some(key.id.clone()),
@@ -256,7 +306,13 @@ impl LoadedConfig {
                         created_at: key.created_at,
                     })
                     .collect();
-                (name.clone(), UserConfig { keys })
+                (
+                    name.clone(),
+                    UserConfig {
+                        keys,
+                        targets: user.yaml_targets(),
+                    },
+                )
             })
             .collect();
         let targets = self
@@ -306,7 +362,7 @@ pub fn validate_listen(listen: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_user(username: &str, user: UserConfig) -> Result<Vec<LoadedKey>> {
+fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
     validate_ssh_username(username).map_err(anyhow::Error::msg)?;
     let mut ids = BTreeSet::new();
     let mut fingerprints = BTreeSet::new();
@@ -364,7 +420,28 @@ fn load_user(username: &str, user: UserConfig) -> Result<Vec<LoadedKey>> {
             created_at: key.created_at,
         });
     }
-    Ok(keys)
+    let mut targets = BTreeMap::new();
+    for grant in user.targets {
+        let (target, username) = match grant {
+            TargetGrantConfig::Target(target) => (target, None),
+            TargetGrantConfig::Detailed { target, username } => (target, username),
+        };
+        validate_target_pattern(&target).map_err(anyhow::Error::msg)?;
+        let username = username
+            .as_deref()
+            .map(validate_remote_username)
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            !targets.contains_key(&target),
+            tr_fmt!(
+                "Duplicate target grant {target:?}. Keep only one entry",
+                "目标授权 {target:?} 重复，请只保留一条记录"
+            )
+        );
+        targets.insert(target, username);
+    }
+    Ok(LoadedUser { keys, targets })
 }
 
 pub fn client_config_for(algorithm: &Algorithm) -> Arc<client::Config> {
@@ -428,13 +505,13 @@ fn resolve(path: &Path, yaml: YamlConfig) -> Result<LoadedConfig> {
     let socket_mode = parse_socket_mode(&yaml.socket_mode).map_err(anyhow::Error::msg)?;
     let mut users = BTreeMap::new();
     for (name, user) in yaml.users {
-        let keys = load_user(&name, user).map_err(|err| {
+        let user = load_user(&name, user).map_err(|err| {
             anyhow!(tr_fmt!(
                 "Invalid configuration for user {name:?}. {err}",
                 "用户 {name:?} 的配置无效。{err}"
             ))
         })?;
-        users.insert(name, keys);
+        users.insert(name, user);
     }
     let mut targets = BTreeMap::new();
     for (slug, config) in yaml.targets {
@@ -503,6 +580,8 @@ pub fn save_loaded_config_atomic(path: &Path, config: &LoadedConfig) -> Result<(
     #[derive(Serialize)]
     struct UserView<'a> {
         keys: Vec<KeyView<'a>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<TargetGrantConfig>,
     }
 
     #[derive(Serialize)]
@@ -525,8 +604,9 @@ pub fn save_loaded_config_atomic(path: &Path, config: &LoadedConfig) -> Result<(
     let users = config
         .users
         .iter()
-        .map(|(name, keys)| {
-            let keys = keys
+        .map(|(name, user)| {
+            let keys = user
+                .keys
                 .iter()
                 .map(|key| KeyView {
                     id: &key.id,
@@ -535,7 +615,13 @@ pub fn save_loaded_config_atomic(path: &Path, config: &LoadedConfig) -> Result<(
                     created_at: key.created_at,
                 })
                 .collect();
-            (name.as_str(), UserView { keys })
+            (
+                name.as_str(),
+                UserView {
+                    keys,
+                    targets: user.yaml_targets(),
+                },
+            )
         })
         .collect();
     let targets = config
@@ -644,9 +730,11 @@ pub fn sample_config_yaml(listen: &str, socket: &Path) -> String {
     tr_fmt!(
         "# Relative paths resolve from the config directory. Missing keys are generated on first startup.\n{yaml}\n\
         # Under users, add keys by username. Each key requires label and public_key.\n\
+        # Set targets under each user to grant access, e.g. [demo, {{target: prod, username: ops}}]. Omit to deny all, or use ['*'] for all targets.\n\
         # Under targets, set host and the verified host_key for each slug. Defaults are root and port 22.\n",
         "# 相对路径以配置文件所在目录为准。首次启动时自动生成缺失的密钥。\n{yaml}\n\
         # 在 users 下按用户名添加 keys，每个公钥需填写 label 和 public_key。\n\
+        # 在每个用户下设置 targets 授权，例如 [demo, {{target: prod, username: ops}}]。省略时拒绝所有目标，['*'] 表示允许所有目标。\n\
         # 在 targets 下按目标标识填写 host 和已核实的 host_key，默认使用 root 和端口 22。\n"
     )
 }
