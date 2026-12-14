@@ -1,6 +1,6 @@
 use std::{
     fs::{self},
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -47,11 +47,10 @@ pub fn check_code(output: &Output, code: i32) {
     );
 }
 
+/// Port 0 lets the kernel pick a unique port atomically when the daemon binds,
+/// avoiding the reuse race of "bind, drop, hand the port to a child".
 pub fn free_address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("在本机申请空闲 TCP 端口")
-        .local_addr()
-        .unwrap()
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 impl Fixture {
@@ -129,7 +128,9 @@ impl Fixture {
                     if output.status.success() {
                         let status: StatusView = serde_json::from_slice(&output.stdout).unwrap();
                         assert_eq!(Some(status.pid), child.id());
-                        assert_eq!(status.listen, address.to_string());
+                        let bound: SocketAddr = status.listen.parse().unwrap();
+                        assert_eq!(bound.ip(), address.ip());
+                        assert_ne!(bound.port(), 0);
                         assert_eq!(Path::new(&status.socket_path), self.socket);
                         return;
                     }
