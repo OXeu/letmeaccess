@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/OXeu/letmeaccess/actions/workflows/ci.yml/badge.svg)](https://github.com/OXeu/letmeaccess/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/letmeaccess.svg)](https://crates.io/crates/letmeaccess)
-[![codecov](https://codecov.io/gh/OXeu/letmeaccess/graph/badge.svg)](https://codecov.io/gh/OXeu/letmeaccess)
+[![codecov](https://codecov.io/gh/OXeu/letmeaccess/graph/badge.svg?token=BMR17CE3LY)](https://codecov.io/gh/OXeu/letmeaccess)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Lightweight SSH bastion gateway with YAML config, public-key auth, and a local Unix-socket CLI. No database required.
