@@ -5,10 +5,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use russh::keys::ssh_key::public::KeyData;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::config::{
-    LoadedConfig, LoadedKey, LoadedTarget, load_config, save_loaded_config_atomic,
+    AccessDenial, LoadedConfig, LoadedGrant, LoadedKey, LoadedTarget, load_config,
+    save_loaded_config_atomic,
 };
 use crate::i18n::t;
 use crate::keys::GatewayKeys;
@@ -82,7 +83,7 @@ fn access_targets(username: &str, targets: &[String]) -> Result<Vec<String>, Sta
     Ok(patterns)
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| {
@@ -144,6 +145,7 @@ pub struct GatewayState {
     endpoints: Arc<RwLock<Endpoints>>,
     snapshot: Arc<RwLock<Arc<ConfigSnapshot>>>,
     sessions: sessions::Sessions,
+    expiry_notify: Arc<Notify>,
     writer: Arc<Mutex<()>>,
 }
 
@@ -160,6 +162,7 @@ impl GatewayState {
             endpoints: Arc::new(RwLock::new(endpoints)),
             snapshot: Arc::new(RwLock::new(Arc::new(ConfigSnapshot::new(loaded)))),
             sessions: Default::default(),
+            expiry_notify: Default::default(),
             writer: Arc::new(Mutex::new(())),
         }
     }
@@ -223,7 +226,8 @@ impl GatewayState {
             let (previous, handles) = {
                 let mut current = state.snapshot.write().unwrap();
                 let mut sessions = state.sessions.lock().unwrap();
-                let handles = sessions::revoke_changed(&mut sessions, &current, &next);
+                let handles =
+                    sessions::revoke_changed(&mut sessions, &current, &next, &state.expiry_notify);
                 (std::mem::replace(&mut *current, next), handles)
             };
             drop(lock);
@@ -276,9 +280,10 @@ impl GatewayState {
                 targets: user
                     .targets
                     .iter()
-                    .map(|(target, remote_username)| TargetGrantView {
+                    .map(|(target, grant)| TargetGrantView {
                         target: target.clone(),
-                        remote_username: remote_username.clone(),
+                        remote_username: grant.username.clone(),
+                        expires_at: grant.expires_at,
                     })
                     .collect(),
             })
@@ -393,13 +398,12 @@ impl GatewayState {
             .iter()
             .filter(|(name, _)| username.is_none_or(|user| user == *name))
             .flat_map(|(name, user)| {
-                user.targets
-                    .iter()
-                    .map(|(target, remote_username)| AccessGrantView {
-                        username: name.clone(),
-                        target: target.clone(),
-                        remote_username: remote_username.clone(),
-                    })
+                user.targets.iter().map(|(target, grant)| AccessGrantView {
+                    username: name.clone(),
+                    target: target.clone(),
+                    remote_username: grant.username.clone(),
+                    expires_at: grant.expires_at,
+                })
             })
             .collect()
     }
@@ -409,6 +413,7 @@ impl GatewayState {
         username: &str,
         targets: &[String],
         remote_username: Option<&str>,
+        expires_at: Option<i64>,
     ) -> Result<Vec<AccessGrantView>, StateError> {
         let targets = access_targets(username, targets)?;
         let remote_username = remote_username
@@ -417,14 +422,30 @@ impl GatewayState {
             .map_err(StateError::invalid)?;
         let username = username.to_owned();
         self.edit(move |config| {
+            if expires_at.is_some_and(|expiry| expiry <= now()) {
+                return Err(StateError::invalid(
+                    t(
+                        "Grant expiry must be in the future",
+                        "授权到期时间必须晚于当前时间",
+                    )
+                    .into(),
+                ));
+            }
             let user = config.users.entry(username.clone()).or_default();
             let mut grants = Vec::with_capacity(targets.len());
             for target in targets {
-                user.targets.insert(target.clone(), remote_username.clone());
+                user.targets.insert(
+                    target.clone(),
+                    LoadedGrant {
+                        username: remote_username.clone(),
+                        expires_at,
+                    },
+                );
                 grants.push(AccessGrantView {
                     username: username.clone(),
                     target,
                     remote_username: remote_username.clone(),
+                    expires_at,
                 });
             }
             Ok(grants)
@@ -446,7 +467,7 @@ impl GatewayState {
             })?;
             let mut grants = Vec::with_capacity(targets.len());
             for target in targets {
-                let remote_username = user.targets.get(&target).ok_or_else(|| StateError {
+                let grant = user.targets.get(&target).ok_or_else(|| StateError {
                     code: ErrorCode::NotFound,
                     message: tr_fmt!(
                         "User {username} has no grant for target {target}",
@@ -456,7 +477,8 @@ impl GatewayState {
                 grants.push(AccessGrantView {
                     username: username.clone(),
                     target,
-                    remote_username: remote_username.clone(),
+                    remote_username: grant.username.clone(),
+                    expires_at: grant.expires_at,
                 });
             }
             for grant in &grants {
@@ -580,6 +602,7 @@ impl GatewayState {
         let config = &snapshot.config;
         let registered = snapshot.find_key(username, key.key.key_data());
         let mut remote_username = None;
+        let mut expires_at = None;
         let reason = match (config.users.get(username), registered, target) {
             (None, _, _) => Some(tr_fmt!(
                 "User {username} is not registered. Check the username",
@@ -592,15 +615,21 @@ impl GatewayState {
             (_, _, None) => None,
             (Some(user), _, Some(slug)) => match config.targets.get(slug) {
                 None => Some(StateError::missing_target(slug).message),
-                Some(target) => {
-                    remote_username = user.resolve_remote_username(target).map(str::to_owned);
-                    remote_username.is_none().then(|| {
-                        tr_fmt!(
-                            "User {username} is not authorized to access target {slug}",
-                            "用户 {username} 无权访问目标 {slug}"
-                        )
-                    })
-                }
+                Some(target) => match user.resolve_access(target, now()) {
+                    Ok(access) => {
+                        remote_username = Some(access.remote_username.to_owned());
+                        expires_at = access.expires_at;
+                        None
+                    }
+                    Err(AccessDenial::NotGranted) => Some(tr_fmt!(
+                        "User {username} is not authorized to access target {slug}",
+                        "用户 {username} 无权访问目标 {slug}"
+                    )),
+                    Err(AccessDenial::Expired(_)) => Some(tr_fmt!(
+                        "Access to target {slug} for {username} has expired",
+                        "用户 {username} 对目标 {slug} 的授权已过期"
+                    )),
+                },
             },
         };
         Ok(VerifyResult {
@@ -608,6 +637,7 @@ impl GatewayState {
             username: username.into(),
             target: target.map(str::to_owned),
             remote_username,
+            expires_at,
             key_id: registered.map(|k| k.id.clone()),
             label: registered.map(|k| k.label.clone()),
             fingerprint: Some(key.fingerprint),

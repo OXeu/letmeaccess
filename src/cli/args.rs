@@ -7,8 +7,8 @@ use clap::{
 
 use crate::i18n::{self, Locale, t};
 use crate::validation::{
-    validate_port, validate_remote_username, validate_ssh_username, validate_target_pattern,
-    validate_target_slug,
+    parse_duration_secs, validate_github_username, validate_port, validate_remote_username,
+    validate_ssh_username, validate_target_pattern, validate_target_slug,
 };
 
 #[derive(Parser)]
@@ -71,6 +71,7 @@ fn about_zh(path: &str) -> Option<&'static str> {
         "gateway-key" => "查看网关客户端公钥和指纹，将公钥添加到目标主机的 authorized_keys",
         "reload" => "重新加载网关配置",
         "users" => "列出用户、公钥数量和已授权目标",
+        "share" => "导入 GitHub 公钥并分享目标访问权限",
         "access" => "管理用户的目标访问权限",
         "access list" => "列出目标授权，可按用户名筛选",
         "access grant" => "授予或更新用户的目标访问权限",
@@ -82,6 +83,7 @@ fn about_zh(path: &str) -> Option<&'static str> {
         "targets" => "管理上游目标",
         "targets list" => "列出目标",
         "targets add" => "添加目标并指定主机公钥",
+        "targets install-key" => "通过 SSH 将网关公钥安装到目标主机",
         "targets remove" => "移除目标",
         "targets test" => "测试网关能否通过 SSH 登录目标",
         "verify" => "检查公钥授权。允许时返回 0，拒绝时返回 1，出错时返回 2",
@@ -100,20 +102,28 @@ fn about_zh(path: &str) -> Option<&'static str> {
 
 fn help_zh(path: &str, id: &str) -> Option<&'static str> {
     Some(match (path, id) {
-        ("access grant", "user") => "指定远端登录用户，省略时使用目标的默认用户",
+        ("access grant" | "share", "user") => "指定远端登录用户，省略时使用目标的默认用户",
         ("access grant" | "access revoke", "targets") => "目标标识，或使用 '*' 表示所有目标",
+        (_, "expires") => "授权时长，例如 30s、15m、1h30m、7d、1w，never 表示永不过期",
+        (_, "github") => "从 GitHub 用户账号导入 SSH 公钥",
+        ("share", "target") => "要分享的目标标识",
+        ("share", "username") => "网关用户名，默认为小写 GitHub 用户名",
+        ("targets add", "fetch_host_key") => "从目标获取 SSH 主机公钥并核实指纹",
+        ("targets add", "yes") => "信任获取的主机公钥，跳过确认",
+        ("targets add", "install_gateway_key") => "添加目标后通过 SSH 安装网关公钥",
         ("verify", "target") => "同时检查目标",
         ("sessions kick", "target") => "断开目标的全部会话",
         ("sessions kick", "user") => "断开用户的全部会话",
         ("sessions kick", "session_id") => "断开单个会话",
         ("targets add", "user") => "目标主机上的登录用户",
-        ("keys add", "label") => "公钥标签",
+        ("keys add", "label") => "公钥标签（必填，使用 --github 时默认为 github:<用户名>）",
+        ("keys add", "key_file") => "从文件导入一个或多个公钥，使用 - 从标准输入读取",
         ("keys add", "id") => "指定公钥 ID，省略时自动生成",
         ("keys remove", "key") => return None,
         (_, "key") => "单行 OpenSSH 公钥",
         (_, "key_file") => "读取公钥文件，使用 - 从标准输入读取",
-        (_, "host_key") => "已核实的 OpenSSH 主机公钥",
-        (_, "host_key_file") => "读取主机公钥文件，使用 - 从标准输入读取",
+        (_, "host_key") => "已核实的 OpenSSH 主机公钥或 ssh-keyscan 输出",
+        (_, "host_key_file") => "读取主机公钥文件或 ssh-keyscan 输出，使用 - 从标准输入读取",
         ("targets add", "host") => "主机名或 IP 地址",
         ("targets add", "port") => "SSH 端口",
         (_, "listen") => "SSH 监听地址",
@@ -138,8 +148,10 @@ fn help_zh(path: &str, id: &str) -> Option<&'static str> {
 
 fn value_name_zh(path: &str, id: &str) -> Option<&'static str> {
     Some(match (path, id) {
-        ("access grant", "user") => "远端用户",
+        ("access grant" | "share", "user") => "远端用户",
         ("access grant" | "access revoke", "targets") => "目标",
+        (_, "expires") => "时长",
+        (_, "github") => "GitHub用户名",
         ("keys remove", "key") => "ID或指纹",
         (_, "key") | (_, "host_key") => "公钥",
         (_, "key_file") | (_, "host_key_file") => "路径或-",
@@ -257,6 +269,8 @@ pub(super) enum Action {
     Reload,
     /// List users, key counts, and granted targets
     Users,
+    /// Import GitHub keys and share access to a target
+    Share(ShareArgs),
     /// Manage user public keys
     #[command(subcommand, visible_alias = "key")]
     Keys(Keys),
@@ -296,6 +310,54 @@ pub(super) enum Action {
     /// Manage the letmeaccessd systemd service
     #[command(subcommand)]
     Service(Service),
+}
+
+fn github_username(value: &str) -> Result<String, String> {
+    validate_github_username(value)?;
+    Ok(value.into())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Expiry(Option<i64>);
+
+impl Expiry {
+    pub fn timestamp(self) -> Result<Option<i64>, String> {
+        self.0
+            .map(|duration| {
+                crate::state::now()
+                    .checked_add(duration)
+                    .ok_or_else(|| t("Grant duration is too long", "授权时长过长").to_owned())
+            })
+            .transpose()
+    }
+}
+
+impl std::str::FromStr for Expiry {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let expiry = Self(parse_duration_secs(value)?);
+        expiry.timestamp()?;
+        Ok(expiry)
+    }
+}
+
+#[derive(Args)]
+pub(super) struct ShareArgs {
+    /// Target slug to share
+    #[arg(value_name = "TARGET", value_parser = slug)]
+    pub target: String,
+    /// Import SSH public keys from a GitHub account
+    #[arg(long, value_name = "GH_USER", value_parser = github_username)]
+    pub github: String,
+    /// Gateway username (defaults to the lowercase GitHub username)
+    #[arg(long = "as", value_name = "USERNAME")]
+    pub username: Option<String>,
+    /// Remote login user (defaults to the target's username)
+    #[arg(long, value_name = "REMOTE_USER", value_parser = validate_remote_username)]
+    pub user: Option<String>,
+    /// Grant duration, e.g. 30s, 15m, 1h30m, 7d, 1w or never
+    #[arg(long, default_value = "never", value_name = "DURATION")]
+    pub expires: Expiry,
 }
 
 #[derive(Args)]
@@ -428,6 +490,20 @@ pub(super) struct KeyInput {
     pub key_file: Option<PathBuf>,
 }
 
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub(super) struct AddKeyInput {
+    /// One-line OpenSSH public key
+    #[arg(long, value_name = "PUBKEY")]
+    pub key: Option<String>,
+    /// Import one or more public keys from a file, or - for stdin
+    #[arg(long, value_name = "PATH|-")]
+    pub key_file: Option<PathBuf>,
+    /// Import SSH public keys from a GitHub account
+    #[arg(long, value_name = "GH_USER", value_parser = github_username)]
+    pub github: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub(super) enum Keys {
     /// List keys, optionally for one user
@@ -440,11 +516,11 @@ pub(super) enum Keys {
     Add {
         #[arg(value_name = "USERNAME", value_parser = username)]
         username: String,
-        /// Key label
-        #[arg(long, value_name = "NAME")]
-        label: String,
+        /// Key label (required unless --github sets it to github:<user>)
+        #[arg(long, value_name = "NAME", required_unless_present = "github")]
+        label: Option<String>,
         #[command(flatten)]
-        input: KeyInput,
+        input: AddKeyInput,
         /// Key ID (generated if omitted)
         #[arg(long, value_name = "ID")]
         id: Option<String>,
@@ -478,6 +554,9 @@ pub(super) enum Access {
         /// Remote login user (defaults to the target's username)
         #[arg(long, value_name = "REMOTE_USER", value_parser = validate_remote_username)]
         user: Option<String>,
+        /// Grant duration, e.g. 30s, 15m, 1h30m, 7d, 1w or never
+        #[arg(long, default_value = "never", value_name = "DURATION")]
+        expires: Expiry,
     },
     /// Revoke a user's access to targets
     #[command(visible_alias = "rm")]
@@ -493,12 +572,15 @@ pub(super) enum Access {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 pub(super) struct HostKeyInput {
-    /// Verified OpenSSH host public key
+    /// Verified OpenSSH host public key or ssh-keyscan output
     #[arg(long, value_name = "PUBKEY")]
     pub host_key: Option<String>,
-    /// Read the host public key from a file, or - for stdin
+    /// Read a host key or ssh-keyscan output from a file, or - for stdin
     #[arg(long, value_name = "PATH|-")]
     pub host_key_file: Option<PathBuf>,
+    /// Fetch the SSH host key from the target and verify its fingerprint
+    #[arg(long)]
+    pub fetch_host_key: bool,
 }
 
 #[derive(Subcommand)]
@@ -511,16 +593,27 @@ pub(super) enum Targets {
         #[arg(value_name = "SLUG", value_parser = slug)]
         slug: String,
         /// Hostname or IP address
-        #[arg(long, value_name = "HOST")]
+        #[arg(long, value_name = "HOST", value_parser = crate::validation::validate_host)]
         host: String,
         /// SSH port
         #[arg(long, default_value_t = 22, value_name = "PORT", value_parser = port)]
         port: u16,
         /// Login user on the target host
-        #[arg(long, default_value = "root", value_name = "USER")]
+        #[arg(long, default_value = "root", value_name = "USER", value_parser = validate_remote_username)]
         user: String,
         #[command(flatten)]
         input: HostKeyInput,
+        /// Trust the fetched host key without prompting
+        #[arg(short, long)]
+        yes: bool,
+        /// Install the gateway public key over SSH after adding the target
+        #[arg(long)]
+        install_gateway_key: bool,
+    },
+    /// Install the gateway public key on a target over SSH
+    InstallKey {
+        #[arg(value_name = "SLUG", value_parser = slug)]
+        slug: String,
     },
     /// Remove a target
     #[command(visible_alias = "rm")]

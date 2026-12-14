@@ -28,6 +28,7 @@ fn access_audit_fields_include_only_single_patterns() {
         fields(&Request::GrantAccess {
             username: username.clone(),
             targets: vec!["*".into()],
+            expires_at: None,
             remote_username: None,
         }),
         ("grant_access", Some("alice"), Some("*"))

@@ -1,9 +1,61 @@
 use std::fmt::Write;
 use std::net::IpAddr;
 
-use russh::keys::{HashAlg, PublicKey};
+use russh::keys::{Algorithm, HashAlg, PublicKey};
 
 use crate::i18n::t;
+
+pub fn validate_github_username(username: &str) -> Result<(), String> {
+    if !(1..=39).contains(&username.len())
+        || username.starts_with('-')
+        || username.ends_with('-')
+        || username.contains("--")
+        || !username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(t(
+            "GitHub usernames must be 1 to 39 ASCII letters or digits with optional single hyphens between them",
+            "GitHub 用户名须为 1 至 39 个英文字母或数字，中间可使用单个连字符",
+        ).into());
+    }
+    Ok(())
+}
+
+pub fn parse_duration_secs(mut input: &str) -> Result<Option<i64>, String> {
+    if matches!(input, "never" | "none") {
+        return Ok(None);
+    }
+    let invalid = || {
+        t(
+            "Use a positive duration such as 30s, 15m, 1h30m, 7d or 1w, or never",
+            "请填写正数时长，例如 30s、15m、1h30m、7d、1w，或使用 never 表示永不过期",
+        )
+        .to_owned()
+    };
+    let mut total = 0_i64;
+    while !input.is_empty() {
+        let len = input.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, rest) = input.split_at(len);
+        let value = digits.parse::<i64>().map_err(|_| invalid())?;
+        let unit = match rest.as_bytes().first() {
+            Some(b's') => 1,
+            Some(b'm') => 60,
+            Some(b'h') => 3600,
+            Some(b'd') => 86400,
+            Some(b'w') => 604800,
+            _ => return Err(invalid()),
+        };
+        total = total
+            .checked_add(value.checked_mul(unit).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        input = &rest[1..];
+    }
+    if total == 0 {
+        return Err(invalid());
+    }
+    Ok(Some(total))
+}
 
 pub fn validate_ssh_username(username: &str) -> Result<(), String> {
     if !(3..=40).contains(&username.len())
@@ -158,6 +210,43 @@ pub fn normalize_public_key(input: &str) -> Result<NormalizedKey, String> {
         default_id,
         key,
     })
+}
+
+pub fn parse_host_key_input(input: &str) -> Result<NormalizedKey, String> {
+    let invalid = || {
+        t(
+            "Provide a valid OpenSSH host key or ssh-keyscan output",
+            "请提供有效的 OpenSSH 主机公钥或 ssh-keyscan 输出",
+        )
+        .to_owned()
+    };
+    let rank = |key: &NormalizedKey| match key.algorithm.as_str() {
+        "ssh-ed25519" => 0,
+        alg if alg.starts_with("ecdsa-sha2-") => 1,
+        _ => 2,
+    };
+    let mut best = None;
+    for line in input.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let first = fields.next().ok_or_else(invalid)?;
+        let algorithm = if Algorithm::new(first).is_ok() {
+            first
+        } else {
+            fields.next().ok_or_else(invalid)?
+        };
+        let data = fields.next().ok_or_else(invalid)?;
+        let key = normalize_public_key(&format!("{algorithm} {data}")).map_err(|_| invalid())?;
+        if best
+            .as_ref()
+            .is_none_or(|previous| rank(&key) < rank(previous))
+        {
+            best = Some(key);
+        }
+    }
+    best.ok_or_else(invalid)
 }
 
 pub fn parse_socket_mode(input: &str) -> Result<u32, String> {

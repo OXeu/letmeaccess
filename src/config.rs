@@ -173,6 +173,8 @@ pub enum TargetGrantConfig {
         target: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
     },
 }
 
@@ -221,18 +223,48 @@ pub struct LoadedConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedUser {
     pub keys: Vec<LoadedKey>,
-    pub targets: BTreeMap<String, Option<String>>,
+    pub targets: BTreeMap<String, LoadedGrant>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedGrant {
+    pub username: Option<String>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedAccess<'a> {
+    pub remote_username: &'a str,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessDenial {
+    NotGranted,
+    Expired(i64),
 }
 
 impl LoadedUser {
-    /// An exact grant without an override selects the target's own username,
-    /// even if the wildcard grant specifies a different one.
-    pub fn resolve_remote_username<'a>(&'a self, target: &'a LoadedTarget) -> Option<&'a str> {
+    /// An exact grant takes precedence even when expired or without a username override.
+    pub fn resolve_access<'a>(
+        &'a self,
+        target: &'a LoadedTarget,
+        now: i64,
+    ) -> Result<ResolvedAccess<'a>, AccessDenial> {
         let grant = self
             .targets
             .get(&target.slug)
-            .or_else(|| self.targets.get("*"))?;
-        Some(grant.as_deref().unwrap_or(&target.username))
+            .or_else(|| self.targets.get("*"))
+            .ok_or(AccessDenial::NotGranted)?;
+        if let Some(expiry) = grant.expires_at
+            && expiry <= now
+        {
+            return Err(AccessDenial::Expired(expiry));
+        }
+        Ok(ResolvedAccess {
+            remote_username: grant.username.as_deref().unwrap_or(&target.username),
+            expires_at: grant.expires_at,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -242,11 +274,15 @@ impl LoadedUser {
     fn yaml_targets(&self) -> Vec<TargetGrantConfig> {
         self.targets
             .iter()
-            .map(|(target, username)| match username {
-                None => TargetGrantConfig::Target(target.clone()),
-                Some(_) => TargetGrantConfig::Detailed {
+            .map(|(target, grant)| match grant {
+                LoadedGrant {
+                    username: None,
+                    expires_at: None,
+                } => TargetGrantConfig::Target(target.clone()),
+                _ => TargetGrantConfig::Detailed {
                     target: target.clone(),
-                    username: username.clone(),
+                    username: grant.username.clone(),
+                    expires_at: grant.expires_at,
                 },
             })
             .collect()
@@ -422,9 +458,13 @@ fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
     }
     let mut targets = BTreeMap::new();
     for grant in user.targets {
-        let (target, username) = match grant {
-            TargetGrantConfig::Target(target) => (target, None),
-            TargetGrantConfig::Detailed { target, username } => (target, username),
+        let (target, username, expires_at) = match grant {
+            TargetGrantConfig::Target(target) => (target, None, None),
+            TargetGrantConfig::Detailed {
+                target,
+                username,
+                expires_at,
+            } => (target, username, expires_at),
         };
         validate_target_pattern(&target).map_err(anyhow::Error::msg)?;
         let username = username
@@ -439,7 +479,20 @@ fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
                 "目标授权 {target:?} 重复，请只保留一条记录"
             )
         );
-        targets.insert(target, username);
+        ensure!(
+            expires_at.is_none_or(|expiry| expiry > 0),
+            tr_fmt!(
+                "Grant for {target} requires a positive Unix timestamp in expires_at",
+                "目标 {target} 的授权到期时间 expires_at 须为正整数 Unix 时间戳"
+            )
+        );
+        targets.insert(
+            target,
+            LoadedGrant {
+                username,
+                expires_at,
+            },
+        );
     }
     Ok(LoadedUser { keys, targets })
 }
@@ -731,10 +784,12 @@ pub fn sample_config_yaml(listen: &str, socket: &Path) -> String {
         "# Relative paths resolve from the config directory. Missing keys are generated on first startup.\n{yaml}\n\
         # Under users, add keys by username. Each key requires label and public_key.\n\
         # Set targets under each user to grant access, e.g. [demo, {{target: prod, username: ops}}]. Omit to deny all, or use ['*'] for all targets.\n\
+        # Optional expires_at is a positive Unix timestamp in seconds. An expired exact grant overrides '*'.\n\
         # Under targets, set host and the verified host_key for each slug. Defaults are root and port 22.\n",
         "# 相对路径以配置文件所在目录为准。首次启动时自动生成缺失的密钥。\n{yaml}\n\
         # 在 users 下按用户名添加 keys，每个公钥需填写 label 和 public_key。\n\
         # 在每个用户下设置 targets 授权，例如 [demo, {{target: prod, username: ops}}]。省略时拒绝所有目标，['*'] 表示允许所有目标。\n\
+        # 可选的 expires_at 是以秒为单位的正整数 Unix 时间戳。已过期的精确授权仍优先于 '*'。\n\
         # 在 targets 下按目标标识填写 host 和已核实的 host_key，默认使用 root 和端口 22。\n"
     )
 }

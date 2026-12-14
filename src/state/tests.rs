@@ -52,7 +52,7 @@ impl Fixture {
         key.unwrap();
         target.unwrap();
         state
-            .grant_access("alice", &["demo".into()], None)
+            .grant_access("alice", &["demo".into()], None, None)
             .await
             .unwrap();
         let saved = load_config(&state.config_path).unwrap();
@@ -163,7 +163,7 @@ async fn guards_and_revocations_affect_only_matching_sessions() {
         .unwrap();
     let key = PublicKey::from_openssh(&fixture.key).unwrap();
     state
-        .grant_access("alice", &["other".into()], None)
+        .grant_access("alice", &["other".into()], None, None)
         .await
         .unwrap();
     let other = state.resolve_login("alice:other", &key).unwrap();
@@ -277,7 +277,7 @@ async fn registered_keys_alone_cannot_access_targets() {
         .await
         .unwrap();
     state
-        .grant_access("bob", &["*".into()], Some("ops"))
+        .grant_access("bob", &["*".into()], Some("ops"), None)
         .await
         .unwrap();
     state.reload().await.unwrap();
@@ -319,7 +319,7 @@ async fn grants_follow_effective_username_during_registration_and_revocation() {
     let wildcard = ["*".into()];
     let exact = state.register_session(login.clone(), None);
     state
-        .grant_access("alice", &wildcard, Some("ops"))
+        .grant_access("alice", &wildcard, Some("ops"), None)
         .await
         .unwrap();
     state
@@ -339,12 +339,12 @@ async fn grants_follow_effective_username_during_registration_and_revocation() {
     let other = state.register_session(other_login.clone(), None);
     assert!(!exact.token().is_cancelled());
     state
-        .grant_access("alice", &demo, Some("root"))
+        .grant_access("alice", &demo, Some("root"), None)
         .await
         .unwrap();
     assert!(!exact.token().is_cancelled());
     state
-        .grant_access("alice", &demo, Some("deploy"))
+        .grant_access("alice", &demo, Some("deploy"), None)
         .await
         .unwrap();
     assert!(exact.token().is_cancelled());
@@ -364,7 +364,7 @@ async fn grants_follow_effective_username_during_registration_and_revocation() {
     assert_eq!(fallback.remote_username, "ops");
     let same = state.register_session(fallback, None);
     state
-        .grant_access("alice", &demo, Some("ops"))
+        .grant_access("alice", &demo, Some("ops"), None)
         .await
         .unwrap();
     state.revoke_access("alice", &wildcard).await.unwrap();
@@ -401,7 +401,7 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     for bad in [vec![], vec!["demo".into(), "bad*".into()]] {
         assert_eq!(
             state
-                .grant_access("alice", &bad, None)
+                .grant_access("alice", &bad, None, None)
                 .await
                 .unwrap_err()
                 .code,
@@ -414,7 +414,7 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     }
     assert_eq!(
         state
-            .grant_access("alice", &demo, Some("a b"))
+            .grant_access("alice", &demo, Some("a b"), None)
             .await
             .unwrap_err()
             .code,
@@ -422,7 +422,7 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     );
     assert_eq!(
         state
-            .grant_access("ab", &demo, None)
+            .grant_access("ab", &demo, None, None)
             .await
             .unwrap_err()
             .code,
@@ -430,7 +430,7 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     );
     assert!(state.list_users().is_empty());
     let granted = state
-        .grant_access("alice", &demo, Some("ops"))
+        .grant_access("alice", &demo, Some("ops"), None)
         .await
         .unwrap();
     let before = fs::read(&state.config_path).unwrap();
@@ -452,7 +452,10 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     assert_eq!(state.list_access(None), granted);
     assert_eq!(state.revoke_access("alice", &demo).await.unwrap(), granted);
     assert_eq!(state.list_keys(None), std::slice::from_ref(&key));
-    let grants = state.grant_access("alice", &both, None).await.unwrap();
+    let grants = state
+        .grant_access("alice", &both, None, None)
+        .await
+        .unwrap();
     state.remove_key("alice", &key.id).await.unwrap();
     let status = state.reload().await.unwrap();
     assert_eq!((status.user_count, status.key_count), (1, 0));
@@ -462,4 +465,153 @@ async fn access_edits_are_atomic_and_prune_only_empty_users() {
     assert_eq!(user.targets[1].target, "future");
     assert_eq!(state.revoke_access("alice", &both).await.unwrap(), grants);
     assert_eq!(state.reload().await.unwrap().user_count, 0);
+}
+
+#[tokio::test]
+async fn grants_replace_expiry_and_recheck_open_and_pending_sessions() {
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let login = fixture.authorize().await;
+    let guard = state.register_session(login.clone(), None);
+    let demo = ["demo".into()];
+    for expired in [0, now() - 1, now()] {
+        assert_eq!(
+            state
+                .grant_access("alice", &demo, None, Some(expired))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+    for expiry in [Some(now() + 60), Some(now() + 120), None] {
+        let grants = state
+            .grant_access("alice", &demo, Some("root"), expiry)
+            .await
+            .unwrap();
+        assert_eq!(grants[0].expires_at, expiry);
+        assert_eq!(state.list_access(Some("alice")), grants);
+        assert_eq!(state.list_users()[0].targets[0].expires_at, expiry);
+        assert_eq!(
+            state
+                .verify("alice", &fixture.key, Some("demo"))
+                .unwrap()
+                .expires_at,
+            expiry
+        );
+        let pending = state.register_session(login.clone(), None);
+        assert_eq!(state.list_sessions().len(), 2);
+        assert!(state.list_sessions().iter().all(|s| s.expires_at == expiry));
+        assert!(!pending.token().is_cancelled());
+        assert!(!guard.token().is_cancelled());
+    }
+    let mut config = state.config().config.clone();
+    config
+        .users
+        .get_mut("alice")
+        .unwrap()
+        .targets
+        .get_mut("demo")
+        .unwrap()
+        .expires_at = Some(1);
+    save_loaded_config_atomic(&state.config_path, &config).unwrap();
+    state.reload().await.unwrap();
+    assert!(guard.token().is_cancelled());
+    assert!(state.register_session(login, None).token().is_cancelled());
+    let key = PublicKey::from_openssh(&fixture.key).unwrap();
+    assert!(!state.is_authorized_key("alice:demo", &key));
+    assert!(state.resolve_login("alice:demo", &key).is_none());
+    let verify = || state.verify("alice", &fixture.key, Some("demo")).unwrap();
+    let expired = verify();
+    assert!(!expired.authorized);
+    assert!(expired.reason.unwrap().contains(t("expired", "已过期")));
+    state.revoke_access("alice", &demo).await.unwrap();
+    assert!(
+        verify()
+            .reason
+            .unwrap()
+            .contains(t("not authorized", "无权"))
+    );
+}
+
+#[tokio::test]
+async fn kick_expired_cancels_only_due_sessions_once() {
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let login = fixture.authorize().await;
+    state
+        .add_target("other", "localhost", 22, "root", &fixture.host)
+        .await
+        .unwrap();
+    state
+        .grant_access("alice", &["other".into()], None, None)
+        .await
+        .unwrap();
+    let key = PublicKey::from_openssh(&fixture.key).unwrap();
+    let permanent = state.register_session(state.resolve_login("alice:other", &key).unwrap(), None);
+    let expiring = state.register_session(login, None);
+    let expiry = now() + 2;
+    state
+        .grant_access("alice", &["demo".into()], None, Some(expiry))
+        .await
+        .unwrap();
+    assert_eq!(state.kick_expired(), 0);
+    let delay = std::time::Duration::from_secs(expiry as u64)
+        .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH).unwrap());
+    tokio::time::sleep(delay).await;
+    assert_eq!(state.kick_expired(), 1);
+    assert_eq!(state.kick_expired(), 0);
+    assert!(expiring.token().is_cancelled());
+    assert!(!permanent.token().is_cancelled());
+}
+
+#[tokio::test]
+async fn expiry_watcher_sleeps_idle_and_reschedules_a_live_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{Duration, sleep, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let guard = state.register_session(fixture.authorize().await, None);
+    let shutdown = CancellationToken::new();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn({
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+        let polls = polls.clone();
+        async move {
+            let watcher = state.run_expiry_watcher(shutdown);
+            tokio::pin!(watcher);
+            std::future::poll_fn(|cx| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                watcher.as_mut().poll(cx)
+            })
+            .await
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
+    let demo = ["demo".into()];
+    state
+        .grant_access("alice", &demo, None, Some(now() + 600))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    let expiry = now() + 2;
+    state
+        .grant_access("alice", &demo, None, Some(expiry))
+        .await
+        .unwrap();
+    assert!(!guard.token().is_cancelled());
+    timeout(Duration::from_secs(3), guard.token().cancelled())
+        .await
+        .unwrap();
+    assert!(now() >= expiry);
+    assert!(state.list_sessions().is_empty());
+    shutdown.cancel();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

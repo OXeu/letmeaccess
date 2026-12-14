@@ -20,6 +20,7 @@ fn request_operations_round_trip() {
         json!({"op":"remove_key","username":"dev","key":FINGERPRINT}),
         json!({"op":"list_access","username":null}),
         json!({"op":"grant_access","username":"dev","targets":["*","local"],"remote_username":"ops"}),
+        json!({"op":"grant_access","username":"dev","targets":["local"],"remote_username":null,"expires_at":123456}),
         json!({"op":"revoke_access","username":"dev","targets":["local"]}),
         json!({"op":"list_targets"}),
         json!({"op":"add_target","slug":"local","host":"::1","port":22,"username":"dev","host_key":KEY}),
@@ -55,6 +56,7 @@ fn older_responses_default_missing_grant_fields() {
         serde_json::to_value(session).unwrap(),
     ] {
         assert!(value.get("remote_username").is_none());
+        assert!(value.get("expires_at").is_none());
     }
 }
 
@@ -72,6 +74,7 @@ fn optional_filters_may_be_omitted() {
         Request::GrantAccess {
             username: "dev".into(),
             targets: vec!["*".into()],
+            expires_at: None,
             remote_username: None
         }
     );
@@ -116,9 +119,9 @@ fn successful_responses_use_a_flat_type_tag_in_data() {
         }),
         json!({"type":"gateway_key","public_key":KEY,"fingerprint":FINGERPRINT,"algorithm":"ssh-ed25519"}),
         json!({"type":"users","users":[{"username":"dev","key_count":1,"target_count":2,
-            "targets":[{"target":"*"},{"target":"local","remote_username":"ops"}]}]}),
+            "targets":[{"target":"*"},{"target":"local","remote_username":"ops","expires_at":123456}]}]}),
         json!({"type":"access","grants":[{"username":"dev","target":"*"},
-            {"username":"dev","target":"local","remote_username":"ops"}]}),
+            {"username":"dev","target":"local","remote_username":"ops","expires_at":123456}]}),
         json!({"type":"keys","keys":[key]}),
         json!({"type":"key","key":key}),
         json!({"type":"targets","targets":[target]}),
@@ -129,11 +132,11 @@ fn successful_responses_use_a_flat_type_tag_in_data() {
         }),
         json!({
             "type":"verify", "authorized":true, "username":"dev", "target":"local", "key_id":"k1",
-            "label":"开发机", "fingerprint":FINGERPRINT, "reason":null, "remote_username":"ops"
+            "label":"开发机", "fingerprint":FINGERPRINT, "reason":null, "remote_username":"ops","expires_at":123456
         }),
         json!({
             "type":"sessions", "sessions":[{"id":"s1", "username":"dev", "target":"local",
-            "key_id":"k1", "remote_username":"ops", "peer_addr":"[::1]:1024", "connected_at":2}]
+            "key_id":"k1", "remote_username":"ops","expires_at":123456, "peer_addr":"[::1]:1024", "connected_at":2}]
         }),
         json!({"type":"kicked","count":1,"session_ids":["s1"]}),
     ] {

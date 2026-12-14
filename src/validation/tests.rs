@@ -168,3 +168,92 @@ fn socket_mode_accepts_octal_without_world_write() {
         assert!(parse_socket_mode(mode).is_err(), "{mode}");
     }
 }
+
+#[test]
+fn github_username_obeys_ascii_and_hyphen_limits() {
+    for name in ["a", "7", "0-Alpha", "Bob-42", &"z".repeat(39)] {
+        assert_eq!(validate_github_username(name), Ok(()));
+    }
+    for name in [
+        "",
+        "用户",
+        "a+b",
+        "a.b",
+        "a_b",
+        "a--b",
+        "-ab",
+        "ab-",
+        "a/b",
+        &"z".repeat(40),
+    ] {
+        assert!(validate_github_username(name).is_err(), "{name:?}");
+    }
+}
+
+#[test]
+fn durations_require_units_and_checked_arithmetic() {
+    for (input, expected) in [
+        ("30s", 30),
+        ("15m", 900),
+        ("2h", 7200),
+        ("7d", 604800),
+        ("1w", 604800),
+        ("1h30m", 5400),
+        ("1w2d3h4m5s", 788645),
+    ] {
+        assert_eq!(parse_duration_secs(input), Ok(Some(expected)), "{input}");
+    }
+    for input in ["never", "none"] {
+        assert_eq!(parse_duration_secs(input), Ok(None));
+    }
+    for input in [
+        "",
+        "0",
+        "0s",
+        "0m0s",
+        "10",
+        "m",
+        "1h30",
+        "1x",
+        "-1h",
+        "1h 2m",
+        "3秒",
+        "9223372036854775808s",
+        "9223372036854775807w",
+        "9223372036854775807s1s",
+    ] {
+        assert!(parse_duration_secs(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn host_keys_accept_keyscan_and_validate_every_line() {
+    let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEc=";
+    let expected = normalize_public_key(PUBLIC_KEY).unwrap();
+    for text in [
+        PUBLIC_KEY.to_owned(),
+        format!("  # banner\r\n\n192.168.1.50 {PUBLIC_KEY} host\n"),
+        format!("[h]:2222\t{PUBLIC_KEY}"),
+        format!("h {ecdsa}\n# banner\n[h]:2222 {PUBLIC_KEY}"),
+        format!("{PUBLIC_KEY}\nh {ecdsa}"),
+    ] {
+        assert_eq!(parse_host_key_input(&text), Ok(expected.clone()), "{text}");
+    }
+    assert_eq!(
+        parse_host_key_input(&format!("host {ecdsa}"))
+            .unwrap()
+            .public_key,
+        ecdsa
+    );
+    for text in [
+        "",
+        "#comment",
+        "host ssh-rsa invalid",
+        "host",
+        &format!("bad\n{PUBLIC_KEY}"),
+        &format!("{PUBLIC_KEY}\nhello"),
+        &format!("ssh-rsa {PUBLIC_KEY}"),
+    ] {
+        assert!(parse_host_key_input(text).is_err(), "{text:?}");
+    }
+}

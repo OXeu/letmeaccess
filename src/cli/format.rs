@@ -42,18 +42,50 @@ pub(super) fn gateway_key(view: &GatewayKeyView) -> String {
     format!("{}\n{}", view.public_key, view.fingerprint)
 }
 
-fn login_target(target: &str, remote_username: Option<&str>) -> String {
-    match remote_username {
+// Gregorian civil date from days since 1970-01-01, using March-based
+// 400-year eras (Howard Hinnant's civil_from_days algorithm).
+pub(super) fn utc(timestamp: i64) -> String {
+    let days = timestamp.div_euclid(86400) + 719468;
+    let era = days.div_euclid(146097);
+    let day = days.rem_euclid(146097);
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let doy = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * doy + 2) / 153;
+    let day = doy - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = era * 400 + year + i64::from(month <= 2);
+    let minutes = timestamp.rem_euclid(86400) / 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+fn login_target(target: &str, remote_username: Option<&str>, expires_at: Option<i64>) -> String {
+    let mut text = match remote_username {
         Some(user) => tr_fmt!("{target} (as {user})", "{target}（远端用户 {user}）"),
         None => target.to_owned(),
+    };
+    if let Some(timestamp) = expires_at {
+        text.push_str(&tr_fmt!(" until {}", " 至 {}", utc(timestamp)));
     }
+    text
 }
 
 pub(super) fn access(view: &AccessGrantView) -> String {
     format!(
         "{}  {}",
         view.username,
-        login_target(&view.target, view.remote_username.as_deref())
+        login_target(
+            &view.target,
+            view.remote_username.as_deref(),
+            view.expires_at
+        )
     )
 }
 
@@ -74,6 +106,7 @@ pub(super) fn user(view: &UserSummary) -> String {
         text.push_str(&login_target(
             &grant.target,
             grant.remote_username.as_deref(),
+            grant.expires_at,
         ));
     }
     text
@@ -122,7 +155,7 @@ pub(super) fn verify(result: &VerifyResult) -> String {
         write!(
             text,
             ":{}",
-            login_target(target, result.remote_username.as_deref())
+            login_target(target, result.remote_username.as_deref(), result.expires_at)
         )
         .unwrap();
     }
@@ -144,7 +177,11 @@ pub(super) fn session(view: &SessionView) -> String {
         "{}  {}:{}  公钥 ID {}",
         view.id,
         view.username,
-        login_target(&view.target, view.remote_username.as_deref()),
+        login_target(
+            &view.target,
+            view.remote_username.as_deref(),
+            view.expires_at
+        ),
         view.key_id
     );
     if let Some(peer) = &view.peer_addr {

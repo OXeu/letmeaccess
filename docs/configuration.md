@@ -21,7 +21,7 @@ users:
         public_key: ssh-ed25519 AAAA...
     targets:
       - demo                         # use demo's configured username
-      - { target: prod, username: ops }
+      - { target: prod, username: ops, expires_at: 1893456000 }
       # - "*"                        # grant all targets
 targets:
   demo:
@@ -59,7 +59,15 @@ Both lists are optional and default to `[]`.
 | `users.<name>.keys` | Public keys that authenticate the user. |
 | `users.<name>.targets` | Targets the user may access. An empty list denies access to every target, even with a valid key. |
 
-Each grant can be a slug such as `demo`, the quoted wildcard `"*"` for all targets, or an object such as `{ target: prod, username: ops }`. The object overrides the remote login account for this user on that target. An exact match takes precedence over `"*"`. Without an override, the gateway uses `targets.<slug>.username`.
+Use a slug such as `demo` or the quoted wildcard `"*"` for a grant with no expiry or account override. The object form of `users.<name>.targets[]` accepts these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `target` | Required target slug or `"*"` for all targets. |
+| `username` | Optional remote login account. Defaults to `targets.<slug>.username`. |
+| `expires_at` | Optional positive integer giving the expiry in seconds since the Unix epoch. Omit for permanent access. The example expires at 00:00 UTC on 1 January 2030. |
+
+An exact grant takes precedence over `"*"` **even after it expires**. At expiry the gateway disconnects active sessions for that grant and denies new logins. For example, if Alice also has a permanent `"*"` grant, she loses access to `prod` at the deadline. Removing the expired `prod` entry makes the wildcard apply again.
 
 You can grant access before defining a target, as with `prod` above. `letmeaccess targets remove` leaves grants in place, so they apply again if you reuse the slug. The CLI keeps a user entry as long as it has any keys or grants.
 

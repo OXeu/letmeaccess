@@ -1,12 +1,15 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::{Disconnect, keys::PublicKey, server};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{ConfigSnapshot, GatewayState, LoadedKey, LoadedTarget, now};
+use crate::config::ResolvedAccess;
 use crate::i18n::t;
 use crate::protocol::SessionView;
 
@@ -17,6 +20,7 @@ pub struct ResolvedLogin {
     pub key_id: String,
     pub target: LoadedTarget,
     pub remote_username: String,
+    pub expires_at: Option<i64>,
 }
 
 pub(super) type Sessions = Arc<Mutex<HashMap<Uuid, ActiveSession>>>;
@@ -25,6 +29,7 @@ pub(super) struct ActiveSession {
     username: String,
     target: String,
     remote_username: String,
+    expires_at: Option<i64>,
     key_id: String,
     peer_addr: Option<SocketAddr>,
     connected_at: i64,
@@ -44,12 +49,20 @@ impl ActiveSession {
 #[derive(Clone)]
 pub(crate) struct SessionId {
     registry: Sessions,
+    expiry_notify: Arc<Notify>,
     id: Uuid,
 }
 
 impl SessionId {
     fn remove(&self) -> Option<ActiveSession> {
-        self.registry.lock().unwrap().remove(&self.id)
+        let removed = self.registry.lock().unwrap().remove(&self.id);
+        if removed
+            .as_ref()
+            .is_some_and(|session| session.expires_at.is_some())
+        {
+            self.expiry_notify.notify_one();
+        }
+        removed
     }
 
     pub(crate) fn disconnect(&self) {
@@ -121,24 +134,28 @@ impl ConfigSnapshot {
             .find(|key| key.id == id)
     }
 
-    fn authorized_target(&self, username: &str, slug: &str) -> Option<(&LoadedTarget, &str)> {
+    fn authorized_target(
+        &self,
+        username: &str,
+        slug: &str,
+    ) -> Option<(&LoadedTarget, ResolvedAccess<'_>)> {
         let target = self.config.targets.get(slug)?;
         let user = self.config.users.get(username)?;
-        Some((target, user.resolve_remote_username(target)?))
+        Some((target, user.resolve_access(target, now()).ok()?))
     }
 
     fn authorized_login(
         &self,
         login: &str,
         public_key: &PublicKey,
-    ) -> Option<(&LoadedKey, &LoadedTarget, &str)> {
+    ) -> Option<(&LoadedKey, &LoadedTarget, ResolvedAccess<'_>)> {
         let (username, slug) = login.split_once(':')?;
         if username.is_empty() || slug.is_empty() || slug.contains(':') {
             return None;
         }
         let key = self.find_key(username, public_key.key_data())?;
-        let (target, remote_username) = self.authorized_target(username, slug)?;
-        Some((key, target, remote_username))
+        let (target, access) = self.authorized_target(username, slug)?;
+        Some((key, target, access))
     }
 }
 
@@ -146,23 +163,29 @@ pub(super) fn revoke_changed(
     sessions: &mut HashMap<Uuid, ActiveSession>,
     current: &ConfigSnapshot,
     next: &ConfigSnapshot,
+    expiry_notify: &Notify,
 ) -> Vec<server::Handle> {
     let mut handles = Vec::new();
     sessions.retain(|_, session| {
-        let unchanged = next
-            .authorized_target(&session.username, &session.target)
-            .is_some_and(|(target, remote_username)| {
-                current.config.targets.get(&session.target) == Some(target)
-                    && remote_username == session.remote_username
-            })
+        if let Some((target, access)) = next.authorized_target(&session.username, &session.target)
+            && current.config.targets.get(&session.target) == Some(target)
+            && access.remote_username == session.remote_username
             && current
                 .key_by_id(&session.username, &session.key_id)
                 .and_then(|key| next.find_key(&session.username, &key.key_data))
-                .is_some_and(|key| key.id == session.key_id);
-        if !unchanged {
-            session.cancel(&mut handles);
+                .is_some_and(|key| key.id == session.key_id)
+        {
+            if session.expires_at != access.expires_at {
+                session.expires_at = access.expires_at;
+                expiry_notify.notify_one();
+            }
+            return true;
         }
-        unchanged
+        if session.expires_at.is_some() {
+            expiry_notify.notify_one();
+        }
+        session.cancel(&mut handles);
+        false
     });
     handles
 }
@@ -174,13 +197,14 @@ impl GatewayState {
 
     pub fn resolve_login(&self, login: &str, public_key: &PublicKey) -> Option<ResolvedLogin> {
         let snapshot = self.config();
-        let (key, target, remote_username) = snapshot.authorized_login(login, public_key)?;
+        let (key, target, access) = snapshot.authorized_login(login, public_key)?;
         Some(ResolvedLogin {
             username: key.username.clone(),
             slug: target.slug.clone(),
             key_id: key.id.clone(),
             target: target.clone(),
-            remote_username: remote_username.to_owned(),
+            remote_username: access.remote_username.to_owned(),
+            expires_at: access.expires_at,
         })
     }
 
@@ -207,6 +231,7 @@ impl GatewayState {
         SessionGuard {
             session: SessionId {
                 registry: self.sessions.clone(),
+                expiry_notify: self.expiry_notify.clone(),
                 id: Uuid::new_v4(),
             },
             token: CancellationToken::new(),
@@ -226,17 +251,22 @@ impl GatewayState {
             Some(key) => snapshot.find_key(&login.username, key.key_data()),
             None => snapshot.key_by_id(&login.username, &login.key_id),
         };
-        if registered.is_none_or(|key| key.id != login.key_id)
-            || snapshot.authorized_target(&login.username, &login.slug)
-                != Some((&login.target, login.remote_username.as_str()))
-        {
+        let Some((_, access)) = snapshot
+            .authorized_target(&login.username, &login.slug)
+            .filter(|(target, access)| {
+                *target == &login.target
+                    && access.remote_username == login.remote_username
+                    && registered.is_some_and(|key| key.id == login.key_id)
+            })
+        else {
             guard.token.cancel();
             return;
-        }
+        };
         let session = ActiveSession {
             username: login.username,
             target: login.slug,
             remote_username: login.remote_username,
+            expires_at: access.expires_at,
             key_id: login.key_id,
             peer_addr,
             connected_at: now(),
@@ -246,6 +276,9 @@ impl GatewayState {
         let mut sessions = self.sessions.lock().unwrap();
         if !guard.token.is_cancelled() {
             sessions.insert(guard.session.id, session);
+            if access.expires_at.is_some() {
+                self.expiry_notify.notify_one();
+            }
         }
     }
 
@@ -260,6 +293,7 @@ impl GatewayState {
                 username: session.username.clone(),
                 target: session.target.clone(),
                 remote_username: Some(session.remote_username.clone()),
+                expires_at: session.expires_at,
                 key_id: session.key_id.clone(),
                 peer_addr: session.peer_addr.map(|addr| addr.to_string()),
                 connected_at: session.connected_at,
@@ -267,6 +301,52 @@ impl GatewayState {
             .collect();
         views.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         views
+    }
+
+    /// Remove due sessions atomically, then cancel their channels and SSH connections.
+    pub fn kick_expired(&self) -> usize {
+        let mut sessions = self.sessions.lock().unwrap();
+        let timestamp = now();
+        let expired: Vec<_> = sessions
+            .extract_if(|_, session| session.expires_at.is_some_and(|expiry| expiry <= timestamp))
+            .collect();
+        drop(sessions);
+        let count = expired.len();
+        let mut handles = Vec::new();
+        for (_, mut session) in expired {
+            session.cancel(&mut handles);
+        }
+        disconnect(handles);
+        count
+    }
+
+    /// Wait for the next deadline or a schedule change. No timer runs while idle.
+    pub async fn run_expiry_watcher(&self, shutdown: CancellationToken) {
+        loop {
+            let earliest = self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|session| session.expires_at)
+                .min();
+            let wait = async {
+                let Some(expiry) = earliest else {
+                    return std::future::pending().await;
+                };
+                let deadline = Duration::from_secs(expiry as u64);
+                let elapsed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                tokio::time::sleep(deadline.saturating_sub(elapsed)).await;
+            };
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = self.expiry_notify.notified() => {},
+                _ = wait => {},
+            }
+            self.kick_expired();
+        }
     }
 
     pub fn kick_sessions(
@@ -303,6 +383,9 @@ impl GatewayState {
                     false
                 });
             }
+        }
+        if !kicked.is_empty() {
+            self.expiry_notify.notify_one();
         }
         disconnect(handles);
         kicked.sort_unstable();

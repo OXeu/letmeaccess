@@ -3,7 +3,7 @@ mod support;
 use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 
 use letmeaccess::protocol::{
-    AccessGrantView, GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult,
+    AccessGrantView, GatewayKeyView, KeyView, SessionView, StatusView, TargetTestResult, TargetView,
 };
 use russh::{
     Channel, ChannelId, MethodKind, MethodSet,
@@ -188,8 +188,14 @@ impl Gateway {
     }
 
     async fn shell(&self, target: &str) -> (Child, ChildStdin, SessionView) {
+        let session = self.shell_as("alice", target).await;
+        assert_eq!(session.2.key_id, self.key.id);
+        session
+    }
+
+    async fn shell_as(&self, username: &str, target: &str) -> (Child, ChildStdin, SessionView) {
         let mut child = self
-            .ssh(&format!("alice:{target}"), "alice")
+            .ssh(&format!("{username}:{target}"), username)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -215,9 +221,8 @@ impl Gateway {
         let sessions: Vec<SessionView> = self.test.json(&["sessions", "list"]).await;
         let session = sessions.iter().find(|s| s.target == target).unwrap();
         assert!(!session.id.is_empty());
-        assert_eq!(session.username, "alice");
+        assert_eq!(session.username, username);
         assert_eq!(session.target, target);
-        assert_eq!(session.key_id, self.key.id);
         assert!(child.try_wait().unwrap().is_none());
         (child, stdin, session.clone())
     }
@@ -365,5 +370,72 @@ async fn changing_and_revoking_a_grant_disconnects_only_affected_ssh_sessions() 
     assert_eq!(reply.as_deref(), Some("still-connected"));
     let _: Vec<AccessGrantView> = test.json(&["access", "revoke", "alice", "other"]).await;
     gateway.assert_disconnected(survivor, &other.id).await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn fetch_share_and_expire_disconnects_real_ssh_and_denies_reconnect() {
+    let gateway = Gateway::start().await;
+    let test = &gateway.test;
+    let port = gateway.upstream_port.to_string();
+    let add = [
+        "targets",
+        "add",
+        "lab",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--user",
+        "remote",
+        "--fetch-host-key",
+        "--json",
+    ];
+    let unconfirmed = run(&mut test.cli(&add)).await;
+    check_code(&unconfirmed, 2);
+    assert!(unconfirmed.stdout.is_empty());
+    let message = String::from_utf8_lossy(&unconfirmed.stderr);
+    assert!(message.contains("--yes") && message.contains("SHA256:"));
+    let added = run(test.cli(&add).arg("--yes")).await;
+    check_code(&added, 0);
+    let target: TargetView = serde_json::from_slice(&added.stdout).unwrap();
+    let host = std::fs::read_to_string(test.dir.join("upstream.pub")).unwrap();
+    assert_eq!(target.host_key, host.trim());
+    let stderr = String::from_utf8_lossy(&added.stderr);
+    for detail in ["127.0.0.1", "ssh-ed25519", &target.host_key_fingerprint] {
+        assert!(stderr.contains(detail), "{stderr}");
+    }
+
+    let first = test.keygen("bob").await;
+    let second = test.keygen("bob2").await;
+    let github = support::Github::start(&first, &second);
+    let output = github
+        .run(
+            test,
+            &[
+                "share",
+                "lab",
+                "--github",
+                "bob",
+                "--expires",
+                "3s",
+                "--json",
+            ],
+        )
+        .await;
+    check_code(&output, 0);
+    let share: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(share["added_keys"], 2);
+    assert_eq!(share["skipped_keys"], 0);
+    let expires_at = share["expires_at"].as_i64().unwrap();
+    let (child, _stdin, session) = gateway.shell_as("bob", "lab").await;
+    assert_eq!(session.expires_at, Some(expires_at));
+    assert_eq!(session.remote_username.as_deref(), Some("remote"));
+    gateway.assert_disconnected(child, &session.id).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(now.as_secs() >= expires_at as u64);
+    gateway.assert_denied("bob:lab", "bob").await;
     gateway.stop().await;
 }

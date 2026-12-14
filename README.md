@@ -74,6 +74,34 @@ letmeaccess access grant alice demo
 ssh -p 2222 alice:demo@127.0.0.1
 ```
 
+## Share a LAN host with a GitHub friend
+
+1. Start the gateway on all IPv4 interfaces and allow TCP port `2222` through the firewall. If the gateway has no public IP, forward port `2222` on your router to the same port on the gateway.
+
+   ```sh
+   letmeaccess service install --listen 0.0.0.0:2222
+   ```
+
+2. Add the LAN host. **Verify the displayed SHA256 fingerprint** against the host console or another trusted source before confirming. Sign in as `ubuntu` with your own SSH credentials to install the gateway key.
+
+   ```sh
+   letmeaccess targets add lab --host 192.168.1.50 --user ubuntu --fetch-host-key --install-gateway-key
+   ```
+
+3. Import Bob's GitHub public keys and grant two hours of access. Active sessions disconnect when the grant expires.
+
+   ```sh
+   letmeaccess share lab --github bob --expires 2h
+   ```
+
+4. Replace `<PUBLIC_IP>` with your public IP and send Bob this command to run.
+
+   ```sh
+   ssh -p 2222 bob:lab@<PUBLIC_IP>
+   ```
+
+5. To end access early, run `letmeaccess access revoke bob lab`.
+
 ## Common commands
 
 Global flags include `--json`, `--lang <en|zh>` (`LETMEACCESS_LANG`), and `--socket <path>` (`LETMEACCESS_SOCK`). The socket defaults to `/run/letmeaccess/letmeaccess.sock` for root. Other users get `$XDG_RUNTIME_DIR/letmeaccess.sock` or, if unset, `$HOME/.letmeaccess/letmeaccess.sock`.
@@ -83,9 +111,13 @@ Global flags include `--json`, `--lang <en|zh>` (`LETMEACCESS_LANG`), and `--soc
 | Gateway status | `letmeaccess status` |
 | Install as systemd service | `letmeaccess service install` |
 | Gateway public key | `letmeaccess gateway-key` |
+| Share a target with a GitHub user | `letmeaccess share lab --github bob --expires 2h` |
 | List / add / test / remove targets | `letmeaccess targets list \| add \| test \| remove` |
+| Add a target and fetch its host key | `letmeaccess targets add lab --host 192.168.1.50 --user ubuntu --fetch-host-key` |
 | List / add / remove user keys | `letmeaccess keys list \| add \| remove` |
+| Import GitHub keys | `letmeaccess keys add bob --github bob` |
 | Grant / revoke target access | `letmeaccess access grant alice demo` · `letmeaccess access revoke alice demo` |
+| Grant temporary access | `letmeaccess access grant bob lab --expires 2h` |
 | Check access (exit 0 allow, 1 deny, 2 error) | `letmeaccess verify alice --key-file alice.pub --target demo` |
 | List / kick sessions | `letmeaccess sessions list` · `sessions kick <id>` |
 | Validate, then apply edits | `letmeaccess validate && letmeaccess reload` |

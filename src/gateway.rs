@@ -56,15 +56,19 @@ impl SshGateway {
         let running = self.run_on_socket(config, listener);
         let handle = running.handle();
         tokio::pin!(running);
-        let result = tokio::select! {
-            result = &mut running => result,
-            _ = shutdown => {
-                stop.cancel();
-                handle.shutdown(t("Gateway shutting down", "网关正在停止").into());
-                running.await
-            }
+        let serve = async {
+            let result = tokio::select! {
+                result = &mut running => result,
+                _ = shutdown => {
+                    stop.cancel();
+                    handle.shutdown(t("Gateway shutting down", "网关正在停止").into());
+                    running.await
+                }
+            };
+            stop.cancel();
+            result
         };
-        stop.cancel();
+        let (result, ()) = tokio::join!(serve, state.run_expiry_watcher(stop.clone()));
         state.kick_sessions(None, None, None);
         result
     }

@@ -92,6 +92,7 @@ fn access_parses_patterns_aliases_and_localized_help() {
         username,
         targets,
         user,
+        ..
     }) = parsed.command
     else {
         panic!("expected access grant");
@@ -265,11 +266,11 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
         .await
         .unwrap();
     let grants = state
-        .grant_access("dev", &["local".into()], Some("ops"))
+        .grant_access("dev", &["local".into()], Some("ops"), None)
         .await
         .unwrap();
     state
-        .grant_access("dev", &["demo".into()], None)
+        .grant_access("dev", &["demo".into()], None, None)
         .await
         .unwrap();
     let public = russh::keys::PublicKey::from_openssh(&key.public_key).unwrap();
@@ -309,6 +310,25 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
                     target.host_key_fingerprint, target.host_key
                 )
             );
+        });
+    }
+    let expiry = crate::state::now() + 3600;
+    let timed = state
+        .grant_access("dev", &["local".into()], Some("ops"), Some(expiry))
+        .await
+        .unwrap();
+    let verified = state.verify("dev", &key.public_key, Some("local")).unwrap();
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            let until = format!("{} {}", t("until", "至"), format::utc(expiry));
+            for line in [
+                format::access(&timed[0]),
+                format::verify(&verified),
+                format::session(&state.list_sessions()[0]),
+                format::user(&state.list_users()[0]),
+            ] {
+                assert!(line.contains(&until), "{line}");
+            }
         });
     }
     assert!(format::gateway_key(&key).contains(&key.public_key));
@@ -527,4 +547,143 @@ fn system_service_changes_without_root_mention_sudo() {
             .to_string();
         assert!(error.contains("sudo"), "{error}");
     }
+}
+
+#[test]
+fn sharing_import_and_install_arguments_and_help_are_localized() {
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            for (args, detail, options) in [
+                (
+                    &["keys", "add", "--help"][..],
+                    t("GitHub account", "GitHub 用户账号"),
+                    &["--github"][..],
+                ),
+                (
+                    &["targets", "add", "--help"],
+                    t("Trust the fetched host key", "信任获取的主机公钥"),
+                    &["--fetch-host-key", "--yes", "--install-gateway-key"],
+                ),
+                (
+                    &["targets", "install-key", "--help"],
+                    t("Install the gateway public key", "安装到目标主机"),
+                    &[],
+                ),
+                (
+                    &["access", "grant", "--help"],
+                    t("Grant duration", "授权时长"),
+                    &["--expires"],
+                ),
+                (
+                    &["share", "--help"],
+                    t("share access to a target", "分享目标访问权限"),
+                    &["--github", "--as", "--user", "--expires"],
+                ),
+            ] {
+                let help = parse(args).err().unwrap();
+                assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+                let text = help.to_string();
+                assert!(text.contains(detail), "{text}");
+                for flag in options {
+                    assert!(text.contains(flag), "{text}");
+                }
+            }
+        });
+    }
+    for args in [
+        &["keys", "add", "bob", "--github", "Bob-42"][..],
+        &["keys", "add", "bob", "--github", "bob", "--label", "Bob"],
+        &["targets", "install-key", "lab"],
+        &[
+            "targets",
+            "add",
+            "lab",
+            "--host",
+            "localhost",
+            "--fetch-host-key",
+            "--yes",
+            "--install-gateway-key",
+        ],
+        &[
+            "targets",
+            "add",
+            "lab",
+            "--host",
+            "localhost",
+            "--fetch-host-key",
+            "-y",
+        ],
+        &["access", "grant", "bob", "lab", "--expires", "never"],
+        &["access", "grant", "bob", "lab", "--expires", "1h30m"],
+        &[
+            "share",
+            "lab",
+            "--github",
+            "Bob",
+            "--as",
+            "bob",
+            "--user",
+            "ops",
+            "--expires",
+            "3s",
+        ],
+    ] {
+        parse(args).unwrap();
+    }
+    for args in [
+        &["keys", "add", "bob", "--key", "key"][..],
+        &["keys", "add", "bob", "--key-file", "-"],
+        &["keys", "add", "bob", "--github", "bob", "--key", "key"],
+        &["verify", "bob", "--github", "bob"],
+        &[
+            "targets",
+            "add",
+            "lab",
+            "--host",
+            "localhost",
+            "--host-key",
+            "key",
+            "--fetch-host-key",
+        ],
+        &["access", "grant", "bob", "lab", "--expires", "0s"],
+        &["share", "lab"],
+        &["share", "lab", "--github", "bad--user"],
+        &[
+            "share",
+            "lab",
+            "--github",
+            "bob",
+            "--expires",
+            "9223372036854775807s",
+        ],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+    let err = commands::execute(parse(&["share", "lab", "--github", "42"]).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("--as"));
+}
+
+#[test]
+fn listen_and_utc_formatting_handle_loopback_and_leap_days() {
+    for host in [
+        "127.0.0.1",
+        "127.12.34.56",
+        "[::1]",
+        "localhost",
+        "LOCALHOST",
+    ] {
+        assert_eq!(
+            commands::listen_port(&format!("{host}:2222")).unwrap(),
+            (2222, true)
+        );
+    }
+    for host in ["0.0.0.0", "[::]", "host.example.com"] {
+        assert_eq!(
+            commands::listen_port(&format!("{host}:22")).unwrap(),
+            (22, false)
+        );
+    }
+    assert_eq!(format::utc(0), "1970-01-01 00:00 UTC");
+    assert_eq!(format::utc(951782400), "2000-02-29 00:00 UTC");
+    assert_eq!(format::utc(1797256800), "2026-12-14 14:00 UTC");
 }

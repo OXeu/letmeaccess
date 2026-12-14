@@ -227,8 +227,17 @@ async fn cli_persists_keys_and_targets_and_distinguishes_verify_exit_codes() {
             "用户 alice 无权访问目标 demo"
         ))
     );
+    let timed: Vec<AccessGrantView> = test
+        .json(&["access", "grant", "alice", "demo", "--expires", "1h30m"])
+        .await;
+    assert!(timed[0].expires_at.is_some());
+    assert_eq!(
+        verify(&test, "alice.pub", 0).await.expires_at,
+        timed[0].expires_at
+    );
     let grants = test.grant("demo").await;
     let allowed = verify(&test, "alice.pub", 0).await;
+    assert_eq!(allowed.expires_at, None);
     assert_eq!(allowed.remote_username.as_deref(), Some("remote"));
     assert_eq!(allowed.key_id.as_ref(), Some(&key.id));
     test.keygen("unregistered").await;
@@ -537,4 +546,145 @@ fi
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+async fn github_and_key_file_imports_are_idempotent_and_share_uses_existing_keys() {
+    let test = Fixture::new();
+    test.init().await;
+    let daemon = test.start().await;
+    let first = test.keygen("first").await;
+    let second = test.keygen("second").await;
+    let github = support::Github::start(&first, &second);
+    let import = ["keys", "add", "bob", "--github", "bob", "--json"];
+    let failed = github
+        .run(
+            &test,
+            &["keys", "add", "bob", "--github", "missing", "--json"],
+        )
+        .await;
+    check_code(&failed, 2);
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("GitHub"));
+    let missing = github
+        .run(&test, &["share", "lab", "--github", "bob", "--json"])
+        .await;
+    check_code(&missing, 2);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("targets add lab"));
+    let keys: Vec<KeyView> = test.json(&["keys", "list", "bob"]).await;
+    assert!(keys.is_empty());
+
+    for (added, skipped) in [(2, 0), (0, 2)] {
+        let result = github.run(&test, &import).await;
+        check_code(&result, 0);
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let keys = result["added"].as_array().unwrap();
+        assert_eq!(keys.len(), added);
+        assert!(keys.iter().all(|key| key["label"] == "github:bob"));
+        assert_eq!(result["skipped"], skipped);
+    }
+    fs::write(
+        test.dir.join("both.pub"),
+        format!("# comment\n{first}\n\n{second}\n"),
+    )
+    .unwrap();
+    let file = [
+        "keys",
+        "add",
+        "dev",
+        "--key-file",
+        "both.pub",
+        "--label",
+        "laptop",
+    ];
+    let rejected = run(test.cli(&file).args(["--id", "one"])).await;
+    check_code(&rejected, 2);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--id"));
+    let imported: serde_json::Value = test.json(&file).await;
+    assert_eq!(imported["added"].as_array().unwrap().len(), 2);
+    let repeated: serde_json::Value = test.json(&file).await;
+    assert_eq!(repeated, serde_json::json!({"added":[], "skipped":2}));
+
+    let host = test.keygen("host").await;
+    fs::write(
+        test.dir.join("known_hosts"),
+        format!("# banner\n[127.0.0.1]:2022 {host}\n"),
+    )
+    .unwrap();
+    let target: TargetView = test
+        .json(&[
+            "targets",
+            "add",
+            "lab",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "2022",
+            "--host-key-file",
+            "known_hosts",
+        ])
+        .await;
+    assert_eq!(target.host_key, host);
+    let output = github
+        .run(
+            &test,
+            &[
+                "share",
+                "lab",
+                "--github",
+                "bob",
+                "--expires",
+                "3s",
+                "--json",
+            ],
+        )
+        .await;
+    check_code(&output, 0);
+    let share: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(share["username"], "bob");
+    assert_eq!(share["github_user"], "bob");
+    assert_eq!(share["target"], "lab");
+    assert_eq!(share["added_keys"], 0);
+    assert_eq!(share["skipped_keys"], 2);
+    assert_eq!(share["loopback_warning"], true);
+    let status: StatusView = test.json(&["status"]).await;
+    let port = status
+        .listen
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    assert_eq!(
+        share["ssh_command"],
+        format!("ssh -p {port} bob:lab@<PUBLIC_HOST>")
+    );
+    let grants: Vec<AccessGrantView> = test.json(&["access", "list", "bob"]).await;
+    assert_eq!(
+        Some(share["expires_at"].as_i64().unwrap()),
+        grants[0].expires_at
+    );
+    let output = github
+        .run(
+            &test,
+            &[
+                "share",
+                "lab",
+                "--github",
+                "bob",
+                "--as",
+                "bobby",
+                "--user",
+                "ops",
+                "--expires",
+                "30m",
+            ],
+        )
+        .await;
+    check_code(&output, 0);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("ops") && text.contains(" UTC"));
+    assert!(text.contains(&format!("ssh -p {port} bobby:lab@<PUBLIC_HOST>")));
+    assert!(text.contains(&format!(
+        "letmeaccess service install --listen 0.0.0.0:{port}"
+    )));
+    test.stop(daemon).await;
 }

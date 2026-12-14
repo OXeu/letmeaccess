@@ -7,15 +7,17 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde_json::json;
 
-use super::args::{Access, Action, Cli, Keys, Sessions, Targets};
-use super::{format, offline, service};
-use crate::client::{ClientError, GatewayClient};
+use super::args::{Access, Action, Cli, Keys, Sessions, ShareArgs, Targets};
+use super::{format, import, install, offline, service};
+use crate::client::GatewayClient;
 use crate::i18n::t;
-use crate::protocol::MAX_FRAME_BYTES;
+use crate::protocol::{MAX_FRAME_BYTES, TargetView};
 use crate::tr_fmt;
-use crate::validation::normalize_public_key;
+use crate::validation::{
+    NormalizedKey, normalize_public_key, parse_host_key_input, validate_ssh_username,
+};
 
-fn public_key(value: Option<String>, file: Option<&Path>, flag: &str) -> Result<String> {
+fn read_input(value: Option<String>, file: Option<&Path>, flag: &str) -> Result<(String, String)> {
     let (input, source) = match (value, file) {
         (Some(key), None) => (key, flag.to_owned()),
         (None, Some(path)) => {
@@ -58,20 +60,49 @@ fn public_key(value: Option<String>, file: Option<&Path>, flag: &str) -> Result<
             "{source} 超过 {MAX_FRAME_BYTES} 字节，请只提供一行 OpenSSH 公钥"
         )
     );
-    let key = normalize_public_key(&input).map_err(|err| {
+    Ok((input, source))
+}
+
+fn parse_key(input: &str, source: &str) -> Result<NormalizedKey> {
+    normalize_public_key(input).map_err(|err| {
         anyhow!(tr_fmt!(
             "Cannot parse the public key from {source}. {err}",
             "无法解析来自 {source} 的公钥。{err}"
         ))
-    })?;
-    Ok(key.public_key)
+    })
 }
 
-fn online<T>(request: impl Future<Output = Result<T, ClientError>>) -> Result<T> {
+fn online<T, E: Into<anyhow::Error>>(request: impl Future<Output = Result<T, E>>) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    Ok(runtime.block_on(request)?)
+    runtime.block_on(request).map_err(Into::into)
+}
+
+fn find_target(client: &GatewayClient, slug: &str) -> Result<TargetView> {
+    online(client.list_targets())?
+        .into_iter()
+        .find(|target| target.slug == slug)
+        .with_context(|| tr_fmt!(
+            "Target {slug} was not found. Check letmeaccess targets list or add it with letmeaccess targets add {slug}",
+            "未找到目标 {slug}。请使用 letmeaccess targets list 检查，或使用 letmeaccess targets add {slug} 添加目标"
+        ))
+}
+
+pub(super) fn listen_port(listen: &str) -> Result<(u16, bool)> {
+    let (host, port) = listen
+        .rsplit_once(':')
+        .context(t("Missing gateway port", "缺少网关端口"))?;
+    let host = host.trim_matches(['[', ']']);
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    Ok((
+        port.parse()
+            .context(t("Invalid gateway port", "网关端口无效"))?,
+        loopback,
+    ))
 }
 
 pub(super) struct Output {
@@ -142,9 +173,48 @@ impl Output {
                 input,
                 id,
             } => {
-                let key = public_key(input.key, input.key_file.as_deref(), "--key")?;
-                let added = online(client.add_key(&username, &label, &key, id.as_deref()))?;
-                self.item(&added, t("Added public key  ", "已添加公钥  "), format::key)
+                let (keys, label) = if let Some(github) = input.github {
+                    (
+                        import::fetch_github_keys(&github)?,
+                        label.unwrap_or_else(|| format!("github:{github}")),
+                    )
+                } else {
+                    let label = label.context(t("Specify --label", "请指定 --label"))?;
+                    let (text, source) = read_input(input.key, input.key_file.as_deref(), "--key")?;
+                    let keys = if input.key_file.is_some() && text.lines().count() > 1 {
+                        import::key_lines(&text)
+                            .map(|line| parse_key(line, &source))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        vec![parse_key(&text, &source)?]
+                    };
+                    ensure!(
+                        !keys.is_empty(),
+                        tr_fmt!("No public keys in {source}", "{source} 中没有公钥")
+                    );
+                    if let [key] = keys.as_slice() {
+                        let added = online(client.add_key(
+                            &username,
+                            &label,
+                            &key.public_key,
+                            id.as_deref(),
+                        ))?;
+                        return self.item(
+                            &added,
+                            t("Added public key  ", "已添加公钥  "),
+                            format::key,
+                        );
+                    }
+                    (keys, label)
+                };
+                let result = online(import::import_keys(
+                    client,
+                    &username,
+                    &label,
+                    keys,
+                    id.as_deref(),
+                ))?;
+                self.show(&result, import::Imported::summary)
             }
             Keys::Remove { username, key } => {
                 let removed = online(client.remove_key(&username, &key))?;
@@ -164,7 +234,13 @@ impl Output {
                 username,
                 targets,
                 user,
-            } => online(client.grant_access(&username, &targets, user.as_deref()))?,
+                expires,
+            } => online(client.grant_access(
+                &username,
+                &targets,
+                user.as_deref(),
+                expires.timestamp().map_err(anyhow::Error::msg)?,
+            ))?,
             Access::Revoke { username, targets } => {
                 online(client.revoke_access(&username, &targets))?
             }
@@ -189,11 +265,35 @@ impl Output {
                 port,
                 user,
                 input,
+                yes,
+                install_gateway_key,
             } => {
-                let key = public_key(input.host_key, input.host_key_file.as_deref(), "--host-key")?;
-                let added = online(client.add_target(&slug, &host, port, &user, &key))?;
-                self.item(&added, t("Added target  ", "已添加目标  "), format::target)
+                let key = if input.fetch_host_key {
+                    let key = online(crate::upstream::fetch_host_key(&host, port))?;
+                    install::confirm_host_key(&host, port, &key, yes, self.json)?;
+                    key
+                } else {
+                    let (text, source) =
+                        read_input(input.host_key, input.host_key_file.as_deref(), "--host-key")?;
+                    parse_host_key_input(&text)
+                        .map_err(anyhow::Error::msg)
+                        .with_context(|| {
+                            tr_fmt!(
+                                "Invalid host key from {source}",
+                                "来自 {source} 的主机公钥无效"
+                            )
+                        })?
+                };
+                let added = online(client.add_target(&slug, &host, port, &user, &key.public_key))?;
+                if !self.json || !install_gateway_key {
+                    self.item(&added, t("Added target  ", "已添加目标  "), format::target)?;
+                }
+                if install_gateway_key {
+                    self.install_key(client, &slug)?;
+                }
+                Ok(())
             }
+            Targets::InstallKey { slug } => self.install_key(client, &slug),
             Targets::Remove { slug } => {
                 let removed = online(client.remove_target(&slug))?;
                 self.item(
@@ -211,6 +311,74 @@ impl Output {
                 Ok(())
             }
         }
+    }
+
+    fn install_key(&self, client: &GatewayClient, slug: &str) -> Result<()> {
+        let key = online(client.gateway_key())?;
+        let target = find_target(client, slug)?;
+        install::install(&target, &key.public_key)?;
+        self.show(&json!({"slug":slug, "installed":true}), |_| {
+            tr_fmt!(
+                "Installed the gateway public key on {slug}",
+                "已在目标 {slug} 上安装网关公钥"
+            )
+        })
+    }
+
+    fn share(&self, client: &GatewayClient, args: ShareArgs) -> Result<()> {
+        let ShareArgs {
+            target,
+            github,
+            username,
+            user,
+            expires,
+        } = args;
+        let username = username.unwrap_or_else(|| github.to_ascii_lowercase());
+        validate_ssh_username(&username).map_err(|reason| {
+            anyhow!(tr_fmt!(
+                "{reason}. Choose a gateway username with --as",
+                "{reason}。请用 --as 指定网关用户名"
+            ))
+        })?;
+        let destination = find_target(client, &target)?;
+        let keys = import::fetch_github_keys(&github)?;
+        let imported = online(import::import_keys(
+            client,
+            &username,
+            &format!("github:{github}"),
+            keys,
+            None,
+        ))?;
+        let expires_at = expires.timestamp().map_err(anyhow::Error::msg)?;
+        let grants = online(client.grant_access(
+            &username,
+            std::slice::from_ref(&target),
+            user.as_deref(),
+            expires_at,
+        ))?;
+        let grant = grants
+            .first()
+            .context(t("Missing access grant", "未收到目标授权"))?;
+        let (port, loopback) = listen_port(&online(client.status())?.listen)?;
+        let command = format!("ssh -p {port} {username}:{target}@<PUBLIC_HOST>");
+        self.show(&json!({
+            "username":username, "target":target, "github_user":github,
+            "remote_username": user.as_ref().unwrap_or(&destination.username),
+            "expires_at":expires_at, "added_keys":imported.added.len(), "skipped_keys":imported.skipped,
+            "ssh_command":command, "loopback_warning":loopback,
+        }), |_| {
+            let mut text = tr_fmt!(
+                "{}\nGranted access  {}\n{command}", "{}\n已授予访问权限  {}\n{command}",
+                imported.summary(), format::access(grant)
+            );
+            if loopback {
+                text.push_str(&tr_fmt!(
+                    "\nWARNING: The gateway listens only on loopback. Run letmeaccess service install --listen 0.0.0.0:{port} or restart letmeaccessd --listen 0.0.0.0:{port}. Open TCP port {port} in the firewall and forward it if needed.",
+                    "\n警告：网关仅监听回环地址。请运行 letmeaccess service install --listen 0.0.0.0:{port} 或使用 letmeaccessd --listen 0.0.0.0:{port} 重启网关。在防火墙中放行 TCP 端口 {port}，必要时设置端口转发。"
+                ));
+            }
+            text
+        })
     }
 
     fn sessions(&self, client: &GatewayClient, action: Sessions) -> Result<()> {
@@ -251,6 +419,7 @@ pub(super) fn execute(args: Cli) -> Result<ExitCode> {
             t("No registered users", "尚未登记用户"),
             format::user,
         )?,
+        Action::Share(args) => output.share(&client, args)?,
         Action::Keys(action) => output.keys(&client, action)?,
         Action::Access(action) => output.access(&client, action)?,
         Action::Targets(action) => output.targets(&client, action)?,
@@ -264,7 +433,8 @@ pub(super) fn execute(args: Cli) -> Result<ExitCode> {
             input,
             target,
         } => {
-            let key = public_key(input.key, input.key_file.as_deref(), "--key")?;
+            let (text, source) = read_input(input.key, input.key_file.as_deref(), "--key")?;
+            let key = parse_key(&text, &source)?.public_key;
             let result = online(client.verify(&username, &key, target.as_deref()))?;
             output.show(&result, format::verify)?;
             if !result.authorized {

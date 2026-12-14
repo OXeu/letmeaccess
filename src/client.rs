@@ -219,11 +219,13 @@ impl GatewayClient {
         username: &str,
         targets: &[String],
         remote_username: Option<&str>,
+        expires_at: Option<i64>,
     ) -> Result<Vec<AccessGrantView>, ClientError> {
         let request = Request::GrantAccess {
             username: username.into(),
             targets: targets.to_vec(),
             remote_username: remote_username.map(str::to_owned),
+            expires_at,
         };
         rpc!(
             self, request, ResponseData::Access { grants } => grants,
@@ -421,7 +423,7 @@ mod tests {
         );
         let targets = ["local".to_owned()];
         let granted = client
-            .grant_access("dev", &targets, Some("ops"))
+            .grant_access("dev", &targets, Some("ops"), None)
             .await
             .unwrap();
         assert_eq!(granted[0].remote_username.as_deref(), Some("ops"));

@@ -204,3 +204,67 @@ impl Fixture {
         .await
     }
 }
+
+/// Only serve /bob.keys. A connection closed without a request stops the thread.
+pub struct Github {
+    address: SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Github {
+    pub fn start(first: &str, second: &str) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(free_address()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let keys = format!("# bob\n{first}\n\n{second}\n");
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream.set_read_timeout(Some(DEADLINE)).unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let Some(request) = lines.next() else { break };
+                let found = request.unwrap().starts_with("GET /bob.keys ");
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = if found {
+                    ("200 OK", keys.as_str())
+                } else {
+                    ("404 Not Found", "")
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        Self {
+            address,
+            thread: Some(thread),
+        }
+    }
+
+    pub async fn run(&self, test: &Fixture, args: &[&str]) -> Output {
+        run(test
+            .cli(args)
+            .env(
+                "LETMEACCESS_GITHUB_BASE_URL",
+                format!("http://{}///", self.address),
+            )
+            .env("no_proxy", "127.0.0.1"))
+        .await
+    }
+}
+
+impl Drop for Github {
+    fn drop(&mut self) {
+        drop(std::net::TcpStream::connect(self.address));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

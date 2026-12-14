@@ -1,6 +1,8 @@
 mod args;
 mod commands;
 mod format;
+mod import;
+mod install;
 mod offline;
 mod service;
 

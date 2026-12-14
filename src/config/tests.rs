@@ -184,9 +184,9 @@ users:
         .unwrap();
     let alice = &config.users["alice"];
     assert!(alice.keys.is_empty());
-    assert_eq!(alice.targets["demo"], None);
-    assert_eq!(alice.targets["prod"].as_deref(), Some("ops"));
-    assert_eq!(alice.targets["*"], None);
+    assert_eq!(alice.targets["demo"], LoadedGrant::default());
+    assert_eq!(alice.targets["prod"].username.as_deref(), Some("ops"));
+    assert_eq!(alice.targets["*"], LoadedGrant::default());
     assert!(config.users["bob"].is_empty());
     save_loaded_config_atomic(&config.path, &config).unwrap();
     let saved = fs::read_to_string(&config.path).unwrap();
@@ -356,4 +356,66 @@ fn atomic_save_replaces_file_and_cleans_up_after_rename_failure() {
     assert!(save_config_atomic(path.parent().unwrap(), &config).is_err());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     assert_eq!(load_config(&path).unwrap().listen, "localhost:2222");
+}
+
+#[test]
+fn expired_exact_grants_shadow_wildcards_and_expiry_round_trips() {
+    let dir = Directory::new();
+    let config = dir
+        .load(
+            "
+users:
+  alice:
+    targets: [demo, {target: lab, expires_at: 10}, {target: '*', username: ops, expires_at: 20}]
+targets:
+  lab:
+    host: localhost
+    host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti
+",
+        )
+        .unwrap();
+    let mut alice = config.users["alice"].clone();
+    let lab = &config.targets["lab"];
+    assert_eq!(
+        alice.resolve_access(lab, 9),
+        Ok(ResolvedAccess {
+            remote_username: "root",
+            expires_at: Some(10)
+        })
+    );
+    assert_eq!(
+        alice.resolve_access(lab, 10),
+        Err(AccessDenial::Expired(10))
+    );
+    alice.targets.remove("lab");
+    assert_eq!(
+        alice.resolve_access(lab, 10),
+        Ok(ResolvedAccess {
+            remote_username: "ops",
+            expires_at: Some(20)
+        })
+    );
+    assert_eq!(
+        alice.resolve_access(lab, 20),
+        Err(AccessDenial::Expired(20))
+    );
+    alice.targets.remove("*");
+    assert_eq!(alice.resolve_access(lab, 10), Err(AccessDenial::NotGranted));
+    save_loaded_config_atomic(&config.path, &config).unwrap();
+    assert_eq!(load_config(&config.path).unwrap().users, config.users);
+    let yaml = serde_json::to_value(config.to_yaml()).unwrap();
+    assert_eq!(
+        yaml["users"]["alice"]["targets"],
+        serde_json::json!([
+            {"target":"*", "username":"ops", "expires_at":20}, "demo", {"target":"lab", "expires_at":10}
+        ])
+    );
+    for bad in ["-1", "0", "1.5", "tomorrow"] {
+        assert!(
+            dir.load(&format!(
+                "users: {{alice: {{targets: [{{target: lab, expires_at: {bad}}}]}}}}"
+            ))
+            .is_err()
+        );
+    }
 }

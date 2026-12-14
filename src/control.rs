@@ -317,9 +317,10 @@ async fn dispatch(state: &GatewayState, request: &Request) -> Result<ResponseDat
             username,
             targets,
             remote_username,
+            expires_at,
         } => ResponseData::Access {
             grants: state
-                .grant_access(username, targets, remote_username.as_deref())
+                .grant_access(username, targets, remote_username.as_deref(), *expires_at)
                 .await?,
         },
         Request::RevokeAccess { username, targets } => ResponseData::Access {

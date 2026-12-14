@@ -74,6 +74,34 @@ letmeaccess access grant alice demo
 ssh -p 2222 alice:demo@127.0.0.1
 ```
 
+## 典型场景：把局域网设备分享给 GitHub 朋友
+
+1. 让网关监听所有 IPv4 接口，并在防火墙中放行 TCP 端口 `2222`。网关需要有公网 IP，或由路由器将公网端口 `2222` 转发到网关的 `2222` 端口。
+
+   ```sh
+   letmeaccess service install --listen 0.0.0.0:2222
+   ```
+
+2. 添加局域网设备。确认前，**通过设备控制台或其他可信渠道核对显示的 SHA256 指纹**。使用自己的 SSH 凭据登录 `ubuntu` 账户，安装网关公钥。
+
+   ```sh
+   letmeaccess targets add lab --host 192.168.1.50 --user ubuntu --fetch-host-key --install-gateway-key
+   ```
+
+3. 导入 Bob 的 GitHub 公钥，授予两小时的访问权限。授权到期时，现有会话会自动断开。
+
+   ```sh
+   letmeaccess share lab --github bob --expires 2h
+   ```
+
+4. 将 `<PUBLIC_IP>` 替换为你的公网 IP，把下面的命令发给 Bob 执行。
+
+   ```sh
+   ssh -p 2222 bob:lab@<PUBLIC_IP>
+   ```
+
+5. 如需提前结束访问，运行 `letmeaccess access revoke bob lab`。
+
 ## 常用命令
 
 全局选项包括 `--json`、`--lang <en|zh>`（`LETMEACCESS_LANG`）和 `--socket <路径>`（`LETMEACCESS_SOCK`）。root 用户的默认套接字路径为 `/run/letmeaccess/letmeaccess.sock`。普通用户默认使用 `$XDG_RUNTIME_DIR/letmeaccess.sock`，未设置 `XDG_RUNTIME_DIR` 时使用 `$HOME/.letmeaccess/letmeaccess.sock`。
@@ -83,9 +111,13 @@ ssh -p 2222 alice:demo@127.0.0.1
 | 查看网关状态 | `letmeaccess status` |
 | 安装为 systemd 服务 | `letmeaccess service install` |
 | 查看网关公钥 | `letmeaccess gateway-key` |
+| 将目标分享给 GitHub 用户 | `letmeaccess share lab --github bob --expires 2h` |
 | 列出 / 添加 / 测试 / 移除目标 | `letmeaccess targets list \| add \| test \| remove` |
+| 添加目标并获取主机公钥 | `letmeaccess targets add lab --host 192.168.1.50 --user ubuntu --fetch-host-key` |
 | 列出 / 添加 / 移除用户公钥 | `letmeaccess keys list \| add \| remove` |
+| 导入 GitHub 公钥 | `letmeaccess keys add bob --github bob` |
 | 授予 / 撤销目标访问权限 | `letmeaccess access grant alice demo` · `letmeaccess access revoke alice demo` |
+| 授予临时访问权限 | `letmeaccess access grant bob lab --expires 2h` |
 | 核验授权（退出码 0 允许，1 拒绝，2 出错） | `letmeaccess verify alice --key-file alice.pub --target demo` |
 | 列出 / 断开会话 | `letmeaccess sessions list` · `sessions kick <会话ID>` |
 | 校验并应用修改 | `letmeaccess validate && letmeaccess reload` |

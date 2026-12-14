@@ -34,6 +34,8 @@ pub enum Request {
         username: String,
         targets: Vec<String>,
         remote_username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
     },
     RevokeAccess {
         username: String,
@@ -157,6 +159,8 @@ pub struct TargetGrantView {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +169,8 @@ pub struct AccessGrantView {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +210,8 @@ pub struct VerifyResult {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub key_id: Option<String>,
     pub label: Option<String>,
     pub fingerprint: Option<String>,
@@ -217,6 +225,8 @@ pub struct SessionView {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub key_id: String,
     pub peer_addr: Option<String>,
     pub connected_at: i64,

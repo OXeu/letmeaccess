@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use russh::{
     AlgorithmKind, Disconnect, client,
     keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
@@ -12,7 +12,57 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::validation::{NormalizedKey, normalize_public_key};
 use crate::{config::LoadedTarget, i18n::t, state::SessionId, tr_fmt};
+
+struct HostKeyProbe(Arc<OnceLock<PublicKey>>);
+
+impl client::Handler for HostKeyProbe {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let _ = self.0.set(key.public_key());
+        Ok(false)
+    }
+}
+
+/// Capture the offered host key without authenticating or trusting it.
+pub async fn fetch_host_key(host: &str, port: u16) -> Result<NormalizedKey> {
+    let probe = async {
+        let stream = TcpStream::connect((host, port)).await?;
+        probe_stream(stream).await
+    };
+    tokio::time::timeout(Duration::from_secs(10), probe).await
+        .with_context(|| tr_fmt!(
+            "Fetching the SSH host key from {host}:{port} timed out after 10 seconds",
+            "获取 {host}:{port} 的 SSH 主机公钥超时（10 秒）"
+        ))?
+        .with_context(|| tr_fmt!(
+            "Cannot fetch the SSH host key from {host}:{port}. Check the address and SSH service",
+            "无法获取 {host}:{port} 的 SSH 主机公钥，请检查地址和 SSH 服务"
+        ))
+}
+
+async fn probe_stream(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) -> Result<NormalizedKey> {
+    let offered = Arc::new(OnceLock::new());
+    let result = client::connect_stream(
+        Arc::new(client::Config::default()),
+        stream,
+        HostKeyProbe(offered.clone()),
+    )
+    .await;
+    // Rejecting the offered key deliberately ends the handshake with UnknownKey.
+    let Some(key) = offered.get() else {
+        result?;
+        anyhow::bail!(t("Server offered no host key", "服务器未提供主机公钥"));
+    };
+    normalize_public_key(&key.to_openssh()?).map_err(anyhow::Error::msg)
+}
 
 pub struct GuestVerifier {
     expected: PublicKey,
@@ -313,6 +363,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetches_offered_host_key_without_authentication() -> Result<()> {
+        let keys = keys().await?;
+        let config = keys.server_config();
+        let expected = config.keys[0].public_key().clone();
+        let (client, server) = duplex(65536);
+        let endpoint = Endpoint {
+            authorized: keys.client_private_key().public_key().clone(),
+            channels: mpsc::channel(1).0,
+        };
+        let (_, fetched) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                server::run_stream(config, server, endpoint),
+                probe_stream(client)
+            )
+        })
+        .await?;
+        let fetched = fetched?;
+        assert_eq!(fetched.key.key_data(), expected.key_data());
+        assert_eq!(
+            fetched.fingerprint,
+            expected.fingerprint(HashAlg::Sha256).to_string()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn server_disconnect_cancels_an_idle_connection() -> Result<()> {
         let keys = keys().await?;
         let expected = keys.server_config().keys[0].public_key().clone();
@@ -347,7 +423,14 @@ mod tests {
             on_disconnect: None,
             session: None,
         };
-        assert!(!verifier.check_server_key(&cert.into()).await?);
+        let certificate = cert.into();
+        assert!(!verifier.check_server_key(&certificate).await?);
+        let mut probe = HostKeyProbe(Arc::new(OnceLock::new()));
+        assert!(!probe.check_server_key(&certificate).await?);
+        assert_eq!(
+            probe.0.get().unwrap().key_data(),
+            verifier.expected.key_data()
+        );
         Ok(())
     }
 
