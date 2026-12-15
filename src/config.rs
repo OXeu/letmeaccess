@@ -544,17 +544,27 @@ fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
     })
 }
 
+pub(crate) const PREFERRED_CIPHERS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_128_GCM,
+    russh::cipher::AES_256_GCM,
+    russh::cipher::CHACHA20_POLY1305,
+    russh::cipher::AES_256_CTR,
+    russh::cipher::AES_192_CTR,
+    russh::cipher::AES_128_CTR,
+];
+
 pub fn client_config_for(algorithm: &Algorithm) -> Arc<client::Config> {
     let mut config = client::Config {
         nodelay: true,
-        channel_buffer_size: 256,
-        window_size: 8 * 1024 * 1024,
+        channel_buffer_size: 32,
+        window_size: 4 * 1024 * 1024,
         maximum_packet_size: 32768,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
         inactivity_timeout: Some(Duration::from_secs(3600)),
         ..Default::default()
     };
+    config.preferred.cipher = Cow::Borrowed(PREFERRED_CIPHERS);
     // 同一主机可同时提供多种主机密钥，只协商配置中指定的类型。
     config.preferred.key.to_mut().retain(|candidate| {
         candidate == algorithm

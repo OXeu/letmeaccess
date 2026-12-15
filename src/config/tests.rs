@@ -215,9 +215,13 @@ async fn gateway_generates_and_reuses_private_keys() {
     assert_eq!(config.auth_rejection_time.as_secs(), 1);
     assert_eq!(config.auth_rejection_time_initial, Some(Duration::ZERO));
     assert!(config.nodelay);
-    assert_eq!(config.channel_buffer_size, 256);
-    assert_eq!(config.window_size, 8 * 1024 * 1024);
+    assert_eq!(config.channel_buffer_size, 32);
+    assert_eq!(config.window_size, 4 * 1024 * 1024);
     assert_eq!(config.maximum_packet_size, 32768);
+    assert_eq!(
+        config.preferred.cipher.first(),
+        Some(&russh::cipher::AES_128_GCM)
+    );
     assert_eq!(config.inactivity_timeout.unwrap().as_secs(), 3600);
     assert_eq!(
         fs::metadata(dir.0.join("keys")).unwrap().mode() & 0o777,
@@ -299,9 +303,13 @@ targets:
     let client = &target.client_config;
     assert_eq!(client.preferred.key.as_ref(), &[Algorithm::Ed25519]);
     assert!(client.nodelay);
-    assert_eq!(client.channel_buffer_size, 256);
-    assert_eq!(client.window_size, 8 * 1024 * 1024);
+    assert_eq!(client.channel_buffer_size, 32);
+    assert_eq!(client.window_size, 4 * 1024 * 1024);
     assert_eq!(client.maximum_packet_size, 32768);
+    assert_eq!(
+        client.preferred.cipher.first(),
+        Some(&russh::cipher::AES_128_GCM)
+    );
     assert_eq!(client.keepalive_interval, Some(Duration::from_secs(30)));
     assert_eq!(client.keepalive_max, 3);
     assert_eq!(client.inactivity_timeout, Some(Duration::from_secs(3600)));

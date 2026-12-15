@@ -67,18 +67,20 @@ impl GatewayKeys {
     }
 
     pub fn server_config(&self) -> Arc<server::Config> {
-        Arc::new(server::Config {
+        let mut config = server::Config {
             keys: vec![self.host_key.clone()],
             methods: MethodSet::from(&[MethodKind::PublicKey][..]),
             auth_rejection_time: Duration::from_secs(1),
             auth_rejection_time_initial: Some(Duration::ZERO),
             inactivity_timeout: Some(Duration::from_secs(3600)),
             nodelay: true,
-            channel_buffer_size: 256,
-            window_size: 8 * 1024 * 1024,
+            channel_buffer_size: 32,
+            window_size: 4 * 1024 * 1024,
             maximum_packet_size: 32768,
             ..Default::default()
-        })
+        };
+        config.preferred.cipher = std::borrow::Cow::Borrowed(crate::config::PREFERRED_CIPHERS);
+        Arc::new(config)
     }
 
     pub fn client_private_key(&self) -> Arc<PrivateKey> {
