@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{
-    CommandFactory, FromArgMatches, Parser,
+    Parser,
     error::{ContextKind, ErrorKind},
 };
 use letmeaccess::{
@@ -16,7 +16,6 @@ use letmeaccess::{
     i18n::{self, Locale, t},
     keys::GatewayKeys,
     state::GatewayState,
-    tr_fmt,
 };
 use tokio::{
     net::TcpListener,
@@ -26,114 +25,40 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Run the SSH gateway and local control service",
-    disable_help_flag = true,
-    disable_version_flag = true,
-    help_template = "{about}\n\nUsage: {usage}\n\nOptions:\n{options}"
-)]
+#[command(version, disable_help_flag = true, disable_version_flag = true,
+    about = t("Run the SSH gateway and local control service","启动 SSH 网关和本机控制服务"),
+    help_template = t("{about}\n\nUsage: {usage}\n\nOptions:\n{options}", "{about}\n\n用法  {usage}\n\n选项\n{options}"))]
 struct Args {
-    /// YAML config file path
-    #[arg(
-        long,
-        env = "LETMEACCESS_CONFIG",
-        hide_env_values = true,
+    #[arg(long, env = "LETMEACCESS_CONFIG", hide_env_values = true,
         default_value_os_t = letmeaccess::config::default_config_path(),
-        value_name = "PATH"
-    )]
+        value_name = t("PATH","路径"), help = t("YAML config file path","指定 YAML 配置文件"))]
     config: PathBuf,
-
-    /// Override the control socket path
-    #[arg(
-        long,
-        env = "LETMEACCESS_SOCK",
-        hide_env_values = true,
-        value_name = "PATH"
-    )]
+    #[arg(long, env = "LETMEACCESS_SOCK", hide_env_values = true, value_name = t("PATH","路径"),
+        help = t("Override the control socket path","覆盖控制套接字路径"))]
     socket: Option<PathBuf>,
-
-    /// Override the SSH listen address, e.g. 127.0.0.1:2222
-    #[arg(
-        long,
-        env = "LETMEACCESS_LISTEN",
-        hide_env_values = true,
-        value_name = "ADDRESS"
-    )]
+    #[arg(long, env = "LETMEACCESS_LISTEN", hide_env_values = true, value_name = t("ADDRESS","地址"),
+        help = t("Override the SSH listen address, e.g. 127.0.0.1:2222","覆盖 SSH 监听地址，例如 127.0.0.1:2222"))]
     listen: Option<String>,
-
-    /// Create a default config file if missing
-    #[arg(long)]
+    #[arg(long, help=t("Create a default config file if missing","配置文件不存在时创建默认配置"))]
     init_if_missing: bool,
-
-    /// Output language: en or zh
-    #[arg(
-        long,
-        env = "LETMEACCESS_LANG",
-        hide_env_values = true,
-        value_name = "LANG",
-        value_parser = letmeaccess::i18n::parse_explicit
-    )]
+    #[arg(long, env = "LETMEACCESS_LANG", hide_env_values = true, value_name = t("LANG","语言"),
+        value_parser = i18n::parse_explicit, help=t("Output language: en or zh","输出语言：en 或 zh"))]
     lang: Option<Locale>,
-
-    /// Show help
-    #[arg(short, long, action = clap::ArgAction::Help)]
+    #[arg(short, long, action = clap::ArgAction::Help,help=t("Show help","显示帮助"))]
     help: Option<bool>,
-
-    /// Show version
-    #[arg(short = 'V', long, action = clap::ArgAction::Version)]
+    #[arg(short = 'V', long, action = clap::ArgAction::Version,help=t("Show version","显示版本"))]
     version: Option<bool>,
-}
-
-fn parse_args(raw: Vec<OsString>) -> clap::error::Result<Args> {
-    let mut command = Args::command();
-    if i18n::is_zh() {
-        command = command
-            .about("启动 SSH 网关和本机控制服务")
-            .help_template("{about}\n\n用法  {usage}\n\n选项\n{options}")
-            .mut_arg("config", |arg| {
-                arg.help("指定 YAML 配置文件").value_name("路径")
-            })
-            .mut_arg("socket", |arg| {
-                arg.help("覆盖控制套接字路径").value_name("路径")
-            })
-            .mut_arg("listen", |arg| {
-                arg.help("覆盖 SSH 监听地址，例如 127.0.0.1:2222")
-                    .value_name("地址")
-            })
-            .mut_arg("init_if_missing", |arg| {
-                arg.help("配置文件不存在时创建默认配置")
-            })
-            .mut_arg("lang", |arg| {
-                arg.help("输出语言：en 或 zh").value_name("语言")
-            })
-            .mut_arg("help", |arg| arg.help("显示帮助"))
-            .mut_arg("version", |arg| arg.help("显示版本"));
-    }
-    let matches = command.try_get_matches_from(raw)?;
-    Args::from_arg_matches(&matches)
 }
 
 fn initialize(path: &Path) -> Result<()> {
     let config = default_config("127.0.0.1:2222", &default_socket_path());
-    let yaml = serde_yaml_ng::to_string(&config).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot generate config file {}. Check the config fields. {err}",
-            "无法生成配置文件 {}，请检查配置字段。{err}",
-            path.display()
-        ))
-    })?;
+    let yaml = serde_yaml_ng::to_string(&config)
+        .map_err(|err| anyhow!(msg::generate(&err, path.display())))?;
     // 仅在路径仍为空时发布，避免覆盖其他进程同时创建的配置。
     if let Err(error) = write_file_atomic(path, yaml.as_bytes(), false)
         && error.kind() != std::io::ErrorKind::AlreadyExists
     {
-        return Err(error).with_context(|| {
-            tr_fmt!(
-                "Cannot create config file {}. Check directory permissions and hard link support",
-                "无法创建配置文件 {}，请检查目录权限和硬链接支持",
-                path.display()
-            )
-        });
+        return Err(error).with_context(|| msg::create(path.display()));
     }
     Ok(())
 }
@@ -142,7 +67,7 @@ fn initialize(path: &Path) -> Result<()> {
 async fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     letmeaccess::i18n::init_from_args(&raw);
-    let args = match parse_args(raw) {
+    let args = match Args::try_parse_from(raw) {
         Ok(args) => args,
         Err(error)
             if matches!(
@@ -165,13 +90,7 @@ async fn main() -> ExitCode {
                 .get(ContextKind::InvalidArg)
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            eprintln!(
-                "{}",
-                tr_fmt!(
-                    "Invalid argument {arg}. Run letmeaccessd --help to check argument names and values",
-                    "参数 {arg} 无效，请运行 letmeaccessd --help 检查参数名称和值"
-                )
-            );
+            eprintln!("{}", msg::argument(&arg));
             return ExitCode::from(2);
         }
     };
@@ -189,16 +108,10 @@ async fn run(args: Args) -> Result<()> {
         i18n::set_locale(lang);
     }
     let filter = match std::env::var("RUST_LOG") {
-        Ok(value) => EnvFilter::try_new(value).context(t(
-            "Cannot parse RUST_LOG. Check the log level",
-            "无法解析 RUST_LOG，请检查日志级别",
-        ))?,
+        Ok(value) => EnvFilter::try_new(value).context(msg::log_level())?,
         Err(std::env::VarError::NotPresent) => EnvFilter::new("letmeaccess=info"),
         Err(e) => {
-            return Err(e).context(t(
-                "Cannot read RUST_LOG. Check the character encoding",
-                "无法读取 RUST_LOG，请检查字符编码",
-            ));
+            return Err(e).context(msg::log_encoding());
         }
     };
     tracing_subscriber::fmt()
@@ -207,34 +120,17 @@ async fn run(args: Args) -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let path = absolute(&args.config).with_context(|| {
-        tr_fmt!(
-            "Cannot resolve the full path of config file {}. Check the file name and current directory",
-            "无法确定配置文件 {} 的完整路径，请检查文件名和当前目录",
-            args.config.display()
-        )
-    })?;
+    let path = absolute(&args.config).with_context(|| msg::config_path(args.config.display()))?;
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !args.init_if_missing {
-                bail!(tr_fmt!(
-                    "Config file {} does not exist. Run letmeaccess init --config {}",
-                    "配置文件 {} 不存在，请运行 letmeaccess init --config {}",
-                    path.display(),
-                    path.display()
-                ));
+                bail!(msg::missing(path.display()));
             }
             initialize(&path)?;
         }
         Err(e) => {
-            return Err(e).with_context(|| {
-                tr_fmt!(
-                    "Cannot inspect config file {}. Check the path and read permissions",
-                    "无法检查配置文件 {}，请检查路径和读取权限",
-                    path.display()
-                )
-            });
+            return Err(e).with_context(|| msg::inspect(path.display()));
         }
     }
     let config = load_config(&path)?;
@@ -243,22 +139,10 @@ async fn run(args: Args) -> Result<()> {
     let listen = args.listen.as_deref().unwrap_or(&config.listen);
     let listener = TcpListener::bind(listen)
         .await
-        .with_context(|| tr_fmt!(
-            "Cannot listen on SSH address {listen}. Check the address, port availability, and bind permissions",
-            "无法监听 SSH 地址 {listen}，请检查地址、端口占用和绑定权限"
-        ))?;
-    let address = listener.local_addr().context(t(
-        "Cannot read the SSH listen address. Check the network configuration",
-        "无法读取 SSH 监听地址，请检查网络配置",
-    ))?;
+        .with_context(|| msg::listen(listen))?;
+    let address = listener.local_addr().context(msg::address())?;
     let socket = match args.socket {
-        Some(path) => absolute(&path).with_context(|| {
-            tr_fmt!(
-                "Cannot resolve the full path of control socket {}. Check the file name and current directory",
-                "无法确定控制套接字 {} 的完整路径，请检查文件名和当前目录",
-                path.display()
-            )
-        })?,
+        Some(path) => absolute(&path).with_context(|| msg::socket_path(path.display()))?,
         None => config.socket.clone(),
     };
     let mode = config.socket_mode;
@@ -301,10 +185,7 @@ async fn run(args: Args) -> Result<()> {
                     Ok(_) => tracing::info!(event = "config_reloaded", config = %path.display()),
                     Err(error) => tracing::error!(
                         event = "config_reload_failed", config = %path.display(), code = ?error.code,
-                        "{}", t(
-                            "Run letmeaccess validate to check the config file. The gateway will keep using the previous configuration",
-                            "请使用 letmeaccess validate 检查配置文件，网关继续使用原配置",
-                        )
+                        "{}", msg::reload()
                     ),
                 },
             }
@@ -312,13 +193,27 @@ async fn run(args: Args) -> Result<()> {
         shutdown.cancel();
     };
     let (ssh, api, ()) = tokio::join!(ssh, api, signals);
+    state.flush_sync().await;
     api?;
-    ssh.context(t(
-        "SSH service exited unexpectedly. Check the listen address and system resources",
-        "SSH 服务异常退出，请检查监听地址和系统资源",
-    ))?;
+    ssh.context(msg::ssh())?;
     tracing::info!(event = "gateway_stopped");
     Ok(())
+}
+
+letmeaccess::messages! {
+    generate(err, path) => "Cannot generate config file {path}. Check the config fields. {err}", "无法生成配置文件 {path}，请检查配置字段。{err}";
+    create(path) => "Cannot create config file {path}. Check directory permissions and hard link support", "无法创建配置文件 {path}，请检查目录权限和硬链接支持";
+    argument(arg) => "Invalid argument {arg}. Run letmeaccessd --help to check argument names and values", "参数 {arg} 无效，请运行 letmeaccessd --help 检查参数名称和值";
+    log_level => "Cannot parse RUST_LOG. Check the log level", "无法解析 RUST_LOG，请检查日志级别";
+    log_encoding => "Cannot read RUST_LOG. Check the character encoding", "无法读取 RUST_LOG，请检查字符编码";
+    config_path(path) => "Cannot resolve the full path of config file {path}. Check the file name and current directory", "无法确定配置文件 {path} 的完整路径，请检查文件名和当前目录";
+    missing(path) => "Config file {path} does not exist. Run letmeaccess init --config {path}", "配置文件 {path} 不存在，请运行 letmeaccess init --config {path}";
+    inspect(path) => "Cannot inspect config file {path}. Check the path and read permissions", "无法检查配置文件 {path}，请检查路径和读取权限";
+    listen(listen) => "Cannot listen on SSH address {listen}. Check the address, port availability, and bind permissions", "无法监听 SSH 地址 {listen}，请检查地址、端口占用和绑定权限";
+    address => "Cannot read the SSH listen address. Check the network configuration", "无法读取 SSH 监听地址，请检查网络配置";
+    socket_path(path) => "Cannot resolve the full path of control socket {path}. Check the file name and current directory", "无法确定控制套接字 {path} 的完整路径，请检查文件名和当前目录";
+    reload => "Run letmeaccess validate to check the config file. The gateway will keep using the previous configuration", "请使用 letmeaccess validate 检查配置文件，网关继续使用原配置";
+    ssh => "SSH service exited unexpectedly. Check the listen address and system resources", "SSH 服务异常退出，请检查监听地址和系统资源";
 }
 
 #[cfg(test)]

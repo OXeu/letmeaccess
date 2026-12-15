@@ -35,15 +35,10 @@ pub async fn fetch_host_key(host: &str, port: u16) -> Result<NormalizedKey> {
         let stream = TcpStream::connect((host, port)).await?;
         probe_stream(stream).await
     };
-    tokio::time::timeout(Duration::from_secs(10), probe).await
-        .with_context(|| tr_fmt!(
-            "Fetching the SSH host key from {host}:{port} timed out after 10 seconds",
-            "获取 {host}:{port} 的 SSH 主机公钥超时（10 秒）"
-        ))?
-        .with_context(|| tr_fmt!(
-            "Cannot fetch the SSH host key from {host}:{port}. Check the address and SSH service",
-            "无法获取 {host}:{port} 的 SSH 主机公钥，请检查地址和 SSH 服务"
-        ))
+    tokio::time::timeout(Duration::from_secs(10), probe)
+        .await
+        .with_context(|| msg::probe_timeout(host, port))?
+        .with_context(|| msg::fetch_key(host, port))
 }
 
 async fn probe_stream(
@@ -114,12 +109,7 @@ pub(crate) async fn connect_session(
     let connect = async {
         let stream = TcpStream::connect((host, port))
             .await
-            .map_err(|err| {
-                anyhow!(tr_fmt!(
-                    "Cannot connect to {address} over SSH. Check the target address and SSH service. {err}",
-                    "无法连接 SSH {address}，请检查目标地址和 SSH 服务。{err}"
-                ))
-            })?;
+            .map_err(|err| anyhow!(msg::connection(&address, &err)))?;
         let _ = stream.set_nodelay(true);
         let verifier = GuestVerifier {
             expected: target.parsed_host_key.clone(),
@@ -139,12 +129,7 @@ pub(crate) async fn connect_session(
     };
     let result = tokio::time::timeout(Duration::from_secs(15), connect)
         .await
-        .map_err(|_| {
-            anyhow!(tr_fmt!(
-                "SSH connection to {address} timed out after 15 seconds. Check the network and SSH service",
-                "连接 SSH {address} 超时（15 秒），请检查网络和 SSH 服务"
-            ))
-        })??;
+        .map_err(|_| anyhow!(msg::timeout(&address)))??;
     tracing::debug!(event = "ssh_target_connected", host, port, username);
     Ok(result)
 }
@@ -165,25 +150,14 @@ async fn handshake(
             | russh::Error::NoCommonAlgo {
                 kind: AlgorithmKind::Key,
                 ..
-            } => anyhow!(tr_fmt!(
-                "SSH host key mismatch for {address}. Verify the target's identity and the configured host_key fingerprint {fingerprint}",
-                "{address} 的主机公钥不匹配，请核实目标身份和配置的 host_key 指纹 {fingerprint}"
-            )),
-            _ => anyhow!(tr_fmt!(
-                "SSH handshake with {address} failed. Check the SSH service. {err}",
-                "与 SSH {address} 握手失败，请检查 SSH 服务。{err}"
-            )),
+            } => anyhow!(msg::mismatch(address, &fingerprint)),
+            _ => anyhow!(msg::handshake(address, &err)),
         })?;
     let hash = if private_key.algorithm().is_rsa() {
         guest
             .best_supported_rsa_hash()
             .await
-            .map_err(|err| {
-                anyhow!(tr_fmt!(
-                    "Cannot determine the RSA signature algorithm for {address}. Check the SSH service configuration. {err}",
-                    "无法获取{address} 的 RSA 签名算法，请检查 SSH 服务配置。{err}"
-                ))
-            })?
+            .map_err(|err| anyhow!(msg::rsa(address, &err)))?
             .flatten()
     } else {
         None
@@ -191,19 +165,8 @@ async fn handshake(
     let result = guest
         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(private_key, hash))
         .await
-        .map_err(|err| {
-            anyhow!(tr_fmt!(
-                "SSH authentication to {address} was interrupted. Check account {username} and the SSH service. {err}",
-                "{address} 的 SSH 认证中断，请检查账户 {username} 和 SSH 服务。{err}"
-            ))
-        })?;
-    ensure!(
-        result.success(),
-        tr_fmt!(
-            "The SSH server at {address} rejected public key authentication for {username}. Add the gateway's client public key to that account's authorized_keys",
-            "{address} 拒绝了账户 {username} 的 SSH 公钥认证，请将网关客户端公钥添加到该账户的 authorized_keys"
-        )
-    );
+        .map_err(|err| anyhow!(msg::authentication(address, username, &err)))?;
+    ensure!(result.success(), msg::rejected(address, username));
     Ok((guest, fingerprint))
 }
 
@@ -216,14 +179,21 @@ pub async fn test_target(private_key: Arc<PrivateKey>, target: &LoadedTarget) ->
             "",
         )
         .await
-        .map_err(|err| {
-            anyhow!(tr_fmt!(
-                "Cannot close the SSH test connection to target {}. Check the target service. {err}",
-                "无法断开目标 {} 的 SSH 测试连接，请检查目标服务。{err}",
-                target.slug
-            ))
-        })?;
+        .map_err(|err| anyhow!(msg::disconnect(&err, &target.slug)))?;
     Ok(fingerprint)
+}
+
+messages! {
+    probe_timeout(host, port) => "Fetching the SSH host key from {host}:{port} timed out after 10 seconds", "获取 {host}:{port} 的 SSH 主机公钥超时（10 秒）";
+    fetch_key(host, port) => "Cannot fetch the SSH host key from {host}:{port}. Check the address and SSH service", "无法获取 {host}:{port} 的 SSH 主机公钥，请检查地址和 SSH 服务";
+    connection(address, err) => "Cannot connect to {address} over SSH. Check the target address and SSH service. {err}", "无法连接 SSH {address}，请检查目标地址和 SSH 服务。{err}";
+    timeout(address) => "SSH connection to {address} timed out after 15 seconds. Check the network and SSH service", "连接 SSH {address} 超时（15 秒），请检查网络和 SSH 服务";
+    mismatch(address, fingerprint) => "SSH host key mismatch for {address}. Verify the target's identity and the configured host_key fingerprint {fingerprint}", "{address} 的主机公钥不匹配，请核实目标身份和配置的 host_key 指纹 {fingerprint}";
+    handshake(address, err) => "SSH handshake with {address} failed. Check the SSH service. {err}", "与 SSH {address} 握手失败，请检查 SSH 服务。{err}";
+    rsa(address, err) => "Cannot determine the RSA signature algorithm for {address}. Check the SSH service configuration. {err}", "无法获取{address} 的 RSA 签名算法，请检查 SSH 服务配置。{err}";
+    authentication(address, username, err) => "SSH authentication to {address} was interrupted. Check account {username} and the SSH service. {err}", "{address} 的 SSH 认证中断，请检查账户 {username} 和 SSH 服务。{err}";
+    rejected(address, username) => "The SSH server at {address} rejected public key authentication for {username}. Add the gateway's client public key to that account's authorized_keys", "{address} 拒绝了账户 {username} 的 SSH 公钥认证，请将网关客户端公钥添加到该账户的 authorized_keys";
+    disconnect(err, slug) => "Cannot close the SSH test connection to target {slug}. Check the target service. {err}", "无法断开目标 {slug} 的 SSH 测试连接，请检查目标服务。{err}";
 }
 
 #[cfg(test)]

@@ -3,8 +3,6 @@ use std::net::IpAddr;
 
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 
-use crate::i18n::t;
-
 pub fn validate_github_username(username: &str) -> Result<(), String> {
     if !(1..=39).contains(&username.len())
         || username.starts_with('-')
@@ -14,10 +12,7 @@ pub fn validate_github_username(username: &str) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
-        return Err(t(
-            "GitHub usernames must be 1 to 39 ASCII letters or digits with optional single hyphens between them",
-            "GitHub 用户名须为 1 至 39 个英文字母或数字，中间可使用单个连字符",
-        ).into());
+        return Err(msg::github().into());
     }
     Ok(())
 }
@@ -26,13 +21,7 @@ pub fn parse_duration_secs(mut input: &str) -> Result<Option<i64>, String> {
     if matches!(input, "never" | "none") {
         return Ok(None);
     }
-    let invalid = || {
-        t(
-            "Use a positive duration such as 30s, 15m, 1h30m, 7d or 1w, or never",
-            "请填写正数时长，例如 30s、15m、1h30m、7d、1w，或使用 never 表示永不过期",
-        )
-        .to_owned()
-    };
+    let invalid = || msg::duration().to_owned();
     let mut total = 0_i64;
     while !input.is_empty() {
         let len = input.bytes().take_while(u8::is_ascii_digit).count();
@@ -64,11 +53,7 @@ pub fn validate_ssh_username(username: &str) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(t(
-            "SSH usernames must be 3 to 40 characters long, start with an ASCII letter, and use only ASCII letters, digits, dots, underscores, and hyphens",
-            "SSH 用户名须为 3 至 40 个字符，以英文字母开头，只能使用英文字母、数字、点、下划线和连字符",
-        )
-        .into());
+        return Err(msg::username().into());
     }
     Ok(())
 }
@@ -76,11 +61,7 @@ pub fn validate_ssh_username(username: &str) -> Result<(), String> {
 pub fn validate_label(label: &str) -> Result<String, String> {
     let label = label.trim();
     if !(1..=80).contains(&label.chars().count()) || label.contains(char::is_control) {
-        return Err(t(
-            "Public key labels must be 1 to 80 characters long and contain no control characters",
-            "公钥标签须为 1 至 80 个字符，请移除控制字符",
-        )
-        .into());
+        return Err(msg::label().into());
     }
     Ok(label.to_owned())
 }
@@ -95,11 +76,7 @@ pub fn validate_target_slug(slug: &str) -> Result<(), String> {
             .bytes()
             .all(|b| alphanumeric(b) || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(t(
-            "Target slugs must be 1 to 63 characters long and start and end with a lowercase ASCII letter or digit. Hyphens, underscores, and dots are also allowed in between",
-            "目标标识须为 1 至 63 个字符，首尾须为小写英文字母或数字，中间还可使用连字符、下划线和点",
-        )
-        .into());
+        return Err(msg::slug().into());
     }
     Ok(())
 }
@@ -108,13 +85,7 @@ pub fn validate_target_pattern(pattern: &str) -> Result<(), String> {
     if pattern == "*" {
         return Ok(());
     }
-    validate_target_slug(pattern).map_err(|_| {
-        t(
-            "Use a target slug or '*' for all targets",
-            "请填写目标标识，或使用 '*' 表示所有目标",
-        )
-        .into()
-    })
+    validate_target_slug(pattern).map_err(|_| msg::pattern().into())
 }
 
 pub fn validate_host(host: &str) -> Result<String, String> {
@@ -135,24 +106,14 @@ pub fn validate_host(host: &str) -> Result<String, String> {
         || !domain.split('.').all(valid_label)
         || domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Err(
-            t(
-                "Use a valid domain name or IP address for the target host. Remove whitespace, protocol, username, port, and path",
-                "目标主机须为有效的域名或 IP 地址，请移除空白字符、协议、用户名、端口和路径",
-            )
-            .into(),
-        );
+        return Err(msg::host().into());
     }
     Ok(host.to_owned())
 }
 
 pub fn validate_port(port: u16) -> Result<u16, String> {
     if port == 0 {
-        return Err(t(
-            "The target port must be an integer from 1 to 65535",
-            "目标端口须为 1 至 65535 之间的整数",
-        )
-        .into());
+        return Err(msg::port().into());
     }
     Ok(port)
 }
@@ -162,11 +123,7 @@ pub fn validate_remote_username(username: &str) -> Result<String, String> {
         || username.contains(char::is_whitespace)
         || username.contains(char::is_control)
     {
-        return Err(t(
-            "Target usernames must be 1 to 64 characters long and contain no whitespace or control characters",
-            "目标用户名须为 1 至 64 个字符，请移除空白字符和控制字符",
-        )
-        .into());
+        return Err(msg::remote().into());
     }
     Ok(username.to_owned())
 }
@@ -181,12 +138,7 @@ pub struct NormalizedKey {
 }
 
 pub fn normalize_public_key(input: &str) -> Result<NormalizedKey, String> {
-    let invalid = || {
-        t(
-            "Enter a valid OpenSSH public key on a single line",
-            "请填写有效的单行 OpenSSH 公钥",
-        )
-    };
+    let invalid = || msg::public_key();
     // 公钥文件可以用一个换行符结束，其他换行均表示有额外的行。
     let line = input
         .strip_suffix("\r\n")
@@ -213,13 +165,7 @@ pub fn normalize_public_key(input: &str) -> Result<NormalizedKey, String> {
 }
 
 pub fn parse_host_key_input(input: &str) -> Result<NormalizedKey, String> {
-    let invalid = || {
-        t(
-            "Provide a valid OpenSSH host key or ssh-keyscan output",
-            "请提供有效的 OpenSSH 主机公钥或 ssh-keyscan 输出",
-        )
-        .to_owned()
-    };
+    let invalid = || msg::host_key().to_owned();
     let rank = |key: &NormalizedKey| match key.algorithm.as_str() {
         "ssh-ed25519" => 0,
         alg if alg.starts_with("ecdsa-sha2-") => 1,
@@ -250,12 +196,7 @@ pub fn parse_host_key_input(input: &str) -> Result<NormalizedKey, String> {
 }
 
 pub fn parse_socket_mode(input: &str) -> Result<u32, String> {
-    let invalid = || {
-        t(
-            "Set control socket permissions to an octal value from 0000 to 0777, such as 0600",
-            "请使用 0000 至 0777 之间的八进制数设置控制套接字权限，例如 0600",
-        )
-    };
+    let invalid = || msg::mode();
     let digits = input.strip_prefix("0o").unwrap_or(input);
     if !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
         return Err(invalid().into());
@@ -265,16 +206,26 @@ pub fn parse_socket_mode(input: &str) -> Result<u32, String> {
         return Err(invalid().into());
     }
     if mode & 0o002 != 0 {
-        return Err(
-            t(
-                "The control socket must not be world-writable. Remove write access for others, for example by setting the mode to 0600",
-                "控制套接字不能允许其他用户写入，请移除其他用户的写权限，例如设置为 0600",
-            )
-            .into(),
-        );
+        return Err(msg::writable().into());
     }
     Ok(mode)
 }
 
 #[cfg(test)]
 mod tests;
+
+messages! {
+    github => "GitHub usernames must be 1 to 39 ASCII letters or digits with optional single hyphens between them", "GitHub 用户名须为 1 至 39 个英文字母或数字，中间可使用单个连字符";
+    duration => "Use a positive duration such as 30s, 15m, 1h30m, 7d or 1w, or never", "请填写正数时长，例如 30s、15m、1h30m、7d、1w，或使用 never 表示永不过期";
+    username => "SSH usernames must be 3 to 40 characters long, start with an ASCII letter, and use only ASCII letters, digits, dots, underscores, and hyphens", "SSH 用户名须为 3 至 40 个字符，以英文字母开头，只能使用英文字母、数字、点、下划线和连字符";
+    label => "Public key labels must be 1 to 80 characters long and contain no control characters", "公钥标签须为 1 至 80 个字符，请移除控制字符";
+    slug => "Target slugs must be 1 to 63 characters long and start and end with a lowercase ASCII letter or digit. Hyphens, underscores, and dots are also allowed in between", "目标标识须为 1 至 63 个字符，首尾须为小写英文字母或数字，中间还可使用连字符、下划线和点";
+    pattern => "Use a target slug or '*' for all targets", "请填写目标标识，或使用 '*' 表示所有目标";
+    host => "Use a valid domain name or IP address for the target host. Remove whitespace, protocol, username, port, and path", "目标主机须为有效的域名或 IP 地址，请移除空白字符、协议、用户名、端口和路径";
+    port => "The target port must be an integer from 1 to 65535", "目标端口须为 1 至 65535 之间的整数";
+    remote => "Target usernames must be 1 to 64 characters long and contain no whitespace or control characters", "目标用户名须为 1 至 64 个字符，请移除空白字符和控制字符";
+    public_key => "Enter a valid OpenSSH public key on a single line", "请填写有效的单行 OpenSSH 公钥";
+    host_key => "Provide a valid OpenSSH host key or ssh-keyscan output", "请提供有效的 OpenSSH 主机公钥或 ssh-keyscan 输出";
+    mode => "Set control socket permissions to an octal value from 0000 to 0777, such as 0600", "请使用 0000 至 0777 之间的八进制数设置控制套接字权限，例如 0600";
+    writable => "The control socket must not be world-writable. Remove write access for others, for example by setting the mode to 0600", "控制套接字不能允许其他用户写入，请移除其他用户的写权限，例如设置为 0600";
+}

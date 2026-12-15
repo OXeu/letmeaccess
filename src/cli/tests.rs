@@ -8,7 +8,7 @@ use clap::error::ErrorKind;
 use uuid::Uuid;
 
 use super::args::{Access, Action, Cli, Service, Targets};
-use super::{commands, format, offline, service};
+use super::{format, service};
 use crate::config::load_config;
 use crate::i18n::{Locale, t, with_locale};
 use crate::keys::GatewayKeys;
@@ -204,7 +204,7 @@ fn invalid_init_options_do_not_create_the_config_directory() {
             (Locale::Zh, "请检查 --listen 和 --socket 的值"),
         ] {
             let error =
-                with_locale(locale, || offline::init(&path, socket, listen, true)).unwrap_err();
+                with_locale(locale, || super::init(&path, socket, listen, true)).unwrap_err();
             assert!(format!("{error:#}").contains(hint), "{error:#}");
         }
         assert!(!dir.exists());
@@ -219,7 +219,7 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
     let path = dir.join("gateway.yaml");
     let socket = Path::new("gateway.sock");
     let listen = "127.0.0.1:2222";
-    offline::init(&path, socket, listen, false).unwrap();
+    super::init(&path, socket, listen, false).unwrap();
     let original = fs::read(&path).unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -236,14 +236,14 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
         ),
     ] {
         let duplicate =
-            with_locale(locale, || offline::init(&path, socket, "[::1]:2222", false)).unwrap_err();
+            with_locale(locale, || super::init(&path, socket, "[::1]:2222", false)).unwrap_err();
         assert!(format!("{duplicate:#}").contains(hint), "{duplicate:#}");
     }
     assert_eq!(fs::read(&path).unwrap(), original);
-    assert!(offline::init(&path, socket, "localhost:0", true).is_err());
+    assert!(super::init(&path, socket, "localhost:0", true).is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    offline::init(&path, socket, "[::1]:2222", true).unwrap();
+    super::init(&path, socket, "[::1]:2222", true).unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -332,7 +332,7 @@ async fn offline_config_preserves_existing_files_and_reports_real_counts() {
         });
     }
     assert!(format::gateway_key(&key).contains(&key.public_key));
-    let summary = offline::validate(&path).unwrap();
+    let summary = super::validate(&path).unwrap();
     assert_eq!(
         (summary.user_count, summary.key_count, summary.target_count),
         (1, 1, 1)
@@ -495,7 +495,7 @@ fn service_file_only_install_replaces_and_uninstall_removes_unit() {
     ];
     for _ in 0..2 {
         assert_eq!(
-            commands::execute(parse(&install).unwrap()).unwrap(),
+            super::execute(parse(&install).unwrap()).unwrap(),
             std::process::ExitCode::SUCCESS
         );
         assert_eq!(
@@ -518,11 +518,11 @@ fn service_file_only_install_replaces_and_uninstall_removes_unit() {
         dir_arg,
     ];
     assert_eq!(
-        commands::execute(parse(&remove).unwrap()).unwrap(),
+        super::execute(parse(&remove).unwrap()).unwrap(),
         std::process::ExitCode::SUCCESS
     );
     assert!(!unit.exists());
-    let error = commands::execute(parse(&remove).unwrap()).unwrap_err();
+    let error = super::execute(parse(&remove).unwrap()).unwrap_err();
     assert!(error.to_string().contains(unit.to_str().unwrap()));
     fs::remove_dir(dir).unwrap();
 }
@@ -542,7 +542,7 @@ fn system_service_changes_without_root_mention_sudo() {
         ][..],
         &["service", "uninstall", "--system"],
     ] {
-        let error = commands::execute(parse(args).unwrap())
+        let error = super::execute(parse(args).unwrap())
             .unwrap_err()
             .to_string();
         assert!(error.contains("sudo"), "{error}");
@@ -659,7 +659,7 @@ fn sharing_import_and_install_arguments_and_help_are_localized() {
     ] {
         assert!(parse(args).is_err(), "{args:?}");
     }
-    let err = commands::execute(parse(&["share", "lab", "--github", "42"]).unwrap()).unwrap_err();
+    let err = super::execute(parse(&["share", "lab", "--github", "42"]).unwrap()).unwrap_err();
     assert!(err.to_string().contains("--as"));
 }
 
@@ -673,13 +673,13 @@ fn listen_and_utc_formatting_handle_loopback_and_leap_days() {
         "LOCALHOST",
     ] {
         assert_eq!(
-            commands::listen_port(&format!("{host}:2222")).unwrap(),
+            super::listen_port(&format!("{host}:2222")).unwrap(),
             (2222, true)
         );
     }
     for host in ["0.0.0.0", "[::]", "host.example.com"] {
         assert_eq!(
-            commands::listen_port(&format!("{host}:22")).unwrap(),
+            super::listen_port(&format!("{host}:22")).unwrap(),
             (22, false)
         );
     }

@@ -4,7 +4,7 @@
 //! `LC_MESSAGES`, `LANG`, then English.
 
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString, c_char};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,52 +76,50 @@ macro_rules! tr_fmt {
     };
 }
 
-fn language_code(raw: &str) -> String {
-    let end = raw.find(['.', '@']).unwrap_or(raw.len());
-    raw[..end].trim().to_ascii_lowercase()
-}
-
-fn is_chinese(code: &str) -> bool {
-    code == "zh" || code.starts_with("zh-") || code.starts_with("zh_")
-}
-
-fn is_english(code: &str) -> bool {
-    code == "en" || code.starts_with("en-") || code.starts_with("en_")
+fn language(raw: &str) -> Option<Locale> {
+    let code = raw.split(['.', '@']).next().unwrap().trim();
+    match code.split(['-', '_']).next().unwrap() {
+        s if s.eq_ignore_ascii_case("zh") => Some(Locale::Zh),
+        s if s.eq_ignore_ascii_case("en") => Some(Locale::En),
+        _ => None,
+    }
 }
 
 pub fn parse_explicit(raw: &str) -> Result<Locale, String> {
-    let code = language_code(raw.trim());
-    if is_english(&code) {
-        Ok(Locale::En)
-    } else if is_chinese(&code) {
-        Ok(Locale::Zh)
-    } else {
-        Err(tr_fmt!(
+    language(raw).ok_or_else(|| {
+        tr_fmt!(
             "unsupported language {raw:?}; use en or zh",
             "不支持语言 {raw:?}，请使用 en 或 zh"
-        ))
-    }
+        )
+    })
 }
 
-/// Uses the first non-empty value; anything other than Chinese resolves to English.
 pub fn detect_from_values<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Locale {
-    let first = values
+    values
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .find(|value| !value.is_empty());
-    match first {
-        Some(value) if is_chinese(&language_code(value)) => Locale::Zh,
-        _ => Locale::En,
-    }
+        .find(|s| !s.trim().is_empty())
+        .and_then(language)
+        .unwrap_or(Locale::En)
 }
 
 pub fn detect_from_env() -> Locale {
-    let values: Vec<Option<String>> = ["LETMEACCESS_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .map(|name| std::env::var(name).ok())
-        .collect();
-    detect_from_values(values.iter().map(Option::as_deref))
+    unsafe extern "C" {
+        fn getenv(name: *const c_char) -> *const c_char;
+    }
+    for name in [c"LETMEACCESS_LANG", c"LC_ALL", c"LC_MESSAGES", c"LANG"] {
+        // SAFETY: the names are NUL terminated. As for std::env on Unix,
+        // callers must not mutate the environment concurrently. Consume the
+        // borrowed value before the next libc environment call.
+        let ptr = unsafe { getenv(name.as_ptr()) };
+        if !ptr.is_null()
+            && let Ok(value) = unsafe { CStr::from_ptr(ptr) }.to_str()
+            && !value.trim().is_empty()
+        {
+            return language(value).unwrap_or(Locale::En);
+        }
+    }
+    Locale::En
 }
 
 fn locale_from_args(args: &[OsString]) -> Option<Locale> {

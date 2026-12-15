@@ -7,35 +7,30 @@ use crate::protocol::{
 };
 use crate::tr_fmt;
 
-use super::offline::Summary;
+use super::Summary;
 
-pub(super) fn summary(config: &Summary) -> String {
-    tr_fmt!(
-        "Config valid  {}\n{} users, {} keys, {} targets",
-        "配置有效  {}\n{} 个用户，{} 个公钥，{} 个目标",
-        config.config_path.display(),
-        config.user_count,
-        config.key_count,
-        config.target_count
-    )
+// Both formats list fields in the same order. Keep positional placeholders
+// and the fields they refer to in a single table.
+macro_rules! render {
+    ($($name:ident($v:ident: $ty:ty) => $en:literal, $zh:literal, $($arg:expr),+;)*) => {
+        $(pub(super) fn $name($v: &$ty) -> String {
+            tr_fmt!($en, $zh, $($arg),+)
+        })*
+    };
 }
-
-pub(super) fn status(view: &StatusView) -> String {
-    tr_fmt!(
+render! {
+    summary(c: Summary) => "Config valid  {}\n{} users, {} keys, {} targets", "配置有效  {}\n{} 个用户，{} 个公钥，{} 个目标",
+        c.config_path.display(), c.user_count, c.key_count, c.target_count;
+    status(v: StatusView) =>
         "letmeaccessd {}  PID {}\nListen       {}\nConfig       {}\nSocket       {}  {}\nClient key   {}\n{} users, {} keys, {} targets, {} active sessions",
         "letmeaccessd {}  PID {}\n监听地址  {}\n配置文件  {}\n控制套接字  {}  {}\n客户端公钥指纹  {}\n{} 个用户，{} 个公钥，{} 个目标，{} 个当前会话",
-        view.version,
-        view.pid,
-        view.listen,
-        view.config_path,
-        view.socket_path,
-        view.socket_mode,
-        view.gateway_key_fingerprint,
-        view.user_count,
-        view.key_count,
-        view.target_count,
-        view.active_sessions
-    )
+        v.version, v.pid, v.listen, v.config_path, v.socket_path, v.socket_mode,
+        v.gateway_key_fingerprint, v.user_count, v.key_count, v.target_count, v.active_sessions;
+    counts(v: UserSummary) => "{}  {} keys  {} targets", "{}  {} 个公钥  {} 个目标",
+        v.username, v.key_count, v.target_count;
+    duration(v: TargetTestResult) => "{} ({} ms)", "{}（{} 毫秒）", v.message, v.duration_ms;
+    session_header(v: SessionView) => "{}  {}:{}  key ID {}", "{}  {}:{}  公钥 ID {}",
+        v.id, v.username, login_target(&v.target, v.remote_username.as_deref(), v.expires_at), v.key_id;
 }
 
 pub(super) fn gateway_key(view: &GatewayKeyView) -> String {
@@ -78,25 +73,16 @@ fn login_target(target: &str, remote_username: Option<&str>, expires_at: Option<
 }
 
 pub(super) fn access(view: &AccessGrantView) -> String {
-    format!(
-        "{}  {}",
-        view.username,
-        login_target(
-            &view.target,
-            view.remote_username.as_deref(),
-            view.expires_at
-        )
-    )
+    let name = login_target(
+        &view.target,
+        view.remote_username.as_deref(),
+        view.expires_at,
+    );
+    format!("{}  {name}", view.username)
 }
 
 pub(super) fn user(view: &UserSummary) -> String {
-    let mut text = tr_fmt!(
-        "{}  {} keys  {} targets",
-        "{}  {} 个公钥  {} 个目标",
-        view.username,
-        view.key_count,
-        view.target_count
-    );
+    let mut text = counts(view);
     for (i, grant) in view.targets.iter().enumerate() {
         text.push_str(if i == 0 {
             t(": ", "：")
@@ -132,12 +118,7 @@ pub(super) fn target(view: &TargetView) -> String {
 }
 
 pub(super) fn test(result: &TargetTestResult) -> String {
-    let mut text = tr_fmt!(
-        "{} ({} ms)",
-        "{}（{} 毫秒）",
-        result.message,
-        result.duration_ms
-    );
+    let mut text = duration(result);
     if let Some(fingerprint) = &result.host_key_fingerprint {
         write!(text, "\n{fingerprint}").unwrap();
     }
@@ -172,18 +153,7 @@ pub(super) fn verify(result: &VerifyResult) -> String {
 }
 
 pub(super) fn session(view: &SessionView) -> String {
-    let mut text = tr_fmt!(
-        "{}  {}:{}  key ID {}",
-        "{}  {}:{}  公钥 ID {}",
-        view.id,
-        view.username,
-        login_target(
-            &view.target,
-            view.remote_username.as_deref(),
-            view.expires_at
-        ),
-        view.key_id
-    );
+    let mut text = session_header(view);
     if let Some(peer) = &view.peer_addr {
         write!(text, "  {peer}").unwrap();
     }

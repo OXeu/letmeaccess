@@ -215,7 +215,9 @@ async fn gateway_generates_and_reuses_private_keys() {
     assert_eq!(config.auth_rejection_time.as_secs(), 1);
     assert_eq!(config.auth_rejection_time_initial, Some(Duration::ZERO));
     assert!(config.nodelay);
-    assert_eq!(config.channel_buffer_size, 32);
+    assert_eq!(config.channel_buffer_size, 256);
+    assert_eq!(config.window_size, 8 * 1024 * 1024);
+    assert_eq!(config.maximum_packet_size, 32768);
     assert_eq!(config.inactivity_timeout.unwrap().as_secs(), 3600);
     assert_eq!(
         fs::metadata(dir.0.join("keys")).unwrap().mode() & 0o777,
@@ -297,7 +299,9 @@ targets:
     let client = &target.client_config;
     assert_eq!(client.preferred.key.as_ref(), &[Algorithm::Ed25519]);
     assert!(client.nodelay);
-    assert_eq!(client.channel_buffer_size, 32);
+    assert_eq!(client.channel_buffer_size, 256);
+    assert_eq!(client.window_size, 8 * 1024 * 1024);
+    assert_eq!(client.maximum_packet_size, 32768);
     assert_eq!(client.keepalive_interval, Some(Duration::from_secs(30)));
     assert_eq!(client.keepalive_max, 3);
     assert_eq!(client.inactivity_timeout, Some(Duration::from_secs(3600)));
@@ -374,7 +378,7 @@ targets:
 ",
         )
         .unwrap();
-    let mut alice = config.users["alice"].clone();
+    let mut alice = (*config.users["alice"]).clone();
     let lab = &config.targets["lab"];
     assert_eq!(
         alice.resolve_access(lab, 9),
@@ -418,4 +422,82 @@ targets:
             .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn yaml_writer_preserves_special_scalars_and_string_types() {
+    let dir = Directory::new();
+    let public_key = dir.keys().await.client_public_key;
+    let mut yaml = default_config("[::1]:2222", Path::new("s: # sock\n\t\\\""));
+    let labels = [
+        "null",
+        "TRUE",
+        "0x20",
+        "001",
+        "1e3",
+        "*",
+        "---",
+        "a: b",
+        "\\\"#tag",
+        "内\u{2028}行\u{2029}尾",
+        "[1,2]",
+        "!!str",
+        "💻",
+        ".nan",
+    ];
+    for (i, label) in labels.iter().enumerate() {
+        yaml.users.insert(
+            format!("dev{i}"),
+            UserConfig {
+                keys: vec![KeyConfig {
+                    label: label.to_string(),
+                    id: Some(format!(" {label} ")),
+                    public_key: public_key.clone(),
+                    created_at: Some(-1),
+                }],
+                targets: vec![
+                    TargetGrantConfig::Target("123".into()),
+                    TargetGrantConfig::Detailed {
+                        target: "null".into(),
+                        username: Some("#ops".into()),
+                        expires_at: Some(i64::MAX),
+                    },
+                ],
+            },
+        );
+    }
+    yaml.targets.insert(
+        "null".into(),
+        TargetConfig {
+            host: "::".into(),
+            port: 22,
+            username: "false".into(),
+            host_key: public_key,
+        },
+    );
+    let path = dir.config();
+    // JSON uses the same string escaping for input except for YAML line breaks.
+    fs::write(
+        &path,
+        serde_json::to_string(&yaml)
+            .unwrap()
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
+    )
+    .unwrap();
+    let loaded = load_config(&path).unwrap();
+    save_loaded_config_atomic(&path, &loaded).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let parsed: YamlConfig = serde_yaml_ng::from_slice(&bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed.users).unwrap(),
+        serde_json::to_value(&yaml.users).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed.targets).unwrap(),
+        serde_json::to_value(&yaml.targets).unwrap()
+    );
+    assert_eq!(parsed.listen, yaml.listen);
+    assert_eq!(parsed.socket, loaded.socket);
+    assert_eq!(load_config(&path).unwrap().users, loaded.users);
 }

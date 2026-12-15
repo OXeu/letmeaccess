@@ -5,6 +5,7 @@ use russh::keys::PublicKey;
 use uuid::Uuid;
 
 use super::*;
+use crate::config::save_loaded_config_atomic;
 use crate::config::{default_config, save_config_atomic};
 
 struct Fixture {
@@ -192,7 +193,7 @@ async fn checked_registration_binds_the_key_to_its_id_and_target() {
     let wrong_id = state.register_checked(login.clone(), None, Some(&other));
     assert!(wrong_id.token().is_cancelled());
     let mut changed = login.clone();
-    changed.target.port += 1;
+    Arc::make_mut(&mut changed.target).view.port += 1;
     let wrong_target = state.register_checked(changed, None, Some(&work));
     assert!(wrong_target.token().is_cancelled());
     assert!(state.list_sessions().is_empty());
@@ -330,7 +331,7 @@ async fn grants_follow_effective_username_during_registration_and_revocation() {
         let resolved = state
             .resolve_login(&format!("alice:{slug}"), &public)
             .unwrap();
-        assert_eq!(resolved.remote_username, username);
+        assert_eq!(resolved.remote_username.as_ref(), username);
         let result = state.verify("alice", &fixture.key, Some(slug)).unwrap();
         assert!(result.authorized);
         assert_eq!(result.remote_username.as_deref(), Some(username));
@@ -356,12 +357,12 @@ async fn grants_follow_effective_username_during_registration_and_revocation() {
     );
     assert!(!other.token().is_cancelled());
     let deploy = state.resolve_login("alice:demo", &public).unwrap();
-    assert_eq!(deploy.remote_username, "deploy");
+    assert_eq!(deploy.remote_username.as_ref(), "deploy");
     let changed = state.register_session(deploy, None);
     state.revoke_access("alice", &demo).await.unwrap();
     assert!(changed.token().is_cancelled());
     let fallback = state.resolve_login("alice:demo", &public).unwrap();
-    assert_eq!(fallback.remote_username, "ops");
+    assert_eq!(fallback.remote_username.as_ref(), "ops");
     let same = state.register_session(fallback, None);
     state
         .grant_access("alice", &demo, Some("ops"), None)
@@ -506,10 +507,7 @@ async fn grants_replace_expiry_and_recheck_open_and_pending_sessions() {
         assert!(!guard.token().is_cancelled());
     }
     let mut config = state.config().config.clone();
-    config
-        .users
-        .get_mut("alice")
-        .unwrap()
+    Arc::make_mut(config.users.get_mut("alice").unwrap())
         .targets
         .get_mut("demo")
         .unwrap()
@@ -614,4 +612,45 @@ async fn expiry_watcher_sleeps_idle_and_reschedules_a_live_session() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn edits_share_unchanged_records_and_flush_the_latest_file() {
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    let login = fixture.authorize().await;
+    let session = state.register_session(login, None);
+    let before = state.config();
+    state
+        .add_key("bob", "work", &fixture.key, None)
+        .await
+        .unwrap();
+    let after = state.config();
+    assert!(Arc::ptr_eq(
+        &before.config.users["alice"],
+        &after.config.users["alice"]
+    ));
+    assert!(Arc::ptr_eq(
+        &before.config.targets["demo"],
+        &after.config.targets["demo"]
+    ));
+    let grants = ["demo".to_owned()];
+    state
+        .grant_access("bob", &grants, None, Some(now() + 120))
+        .await
+        .unwrap();
+    let current = state.config();
+    assert!(Arc::ptr_eq(
+        &after.config.users["bob"].index,
+        &current.config.users["bob"].index
+    ));
+    assert_eq!(current.key_count, 2);
+    assert!(!session.token().is_cancelled());
+    assert_eq!(
+        load_config(&state.config_path).unwrap().users,
+        current.config.users
+    );
+    state.flush_sync().await;
+    assert!(state.writer.lock().await.is_none());
+    state.flush_sync().await;
 }

@@ -1,4 +1,7 @@
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -12,11 +15,13 @@ use russh::{
     client,
     keys::{Algorithm, PublicKey, ssh_key::public::KeyData},
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use uuid::Uuid;
 
 use crate::i18n::t;
+use crate::protocol::{KeyView, TargetView};
 use crate::tr_fmt;
+use crate::validation::NormalizedKey;
 use crate::validation::{
     normalize_public_key, parse_socket_mode, validate_host, validate_label, validate_port,
     validate_remote_username, validate_ssh_username, validate_target_pattern, validate_target_slug,
@@ -29,18 +34,11 @@ pub const SYSTEM_CONFIG_PATH: &str = "/etc/letmeaccess/letmeaccess.yaml";
 pub const SYSTEM_SOCKET_PATH: &str = "/run/letmeaccess/letmeaccess.sock";
 
 pub fn is_root() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        unsafe { geteuid() == 0 }
+    unsafe extern "C" {
+        fn geteuid() -> u32;
     }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { geteuid() == 0 }
 }
 
 pub(crate) fn absolute_env(name: &str) -> Option<PathBuf> {
@@ -62,48 +60,41 @@ pub fn user_config_path() -> PathBuf {
         .unwrap_or_else(|| SYSTEM_CONFIG_PATH.into())
 }
 
-pub fn default_socket_path() -> PathBuf {
-    if is_root() {
-        SYSTEM_SOCKET_PATH.into()
-    } else {
-        user_socket_path()
-    }
-}
-
-pub fn default_config_path() -> PathBuf {
-    if is_root() {
+pub(crate) fn config_path(system: bool) -> PathBuf {
+    if system {
         SYSTEM_CONFIG_PATH.into()
     } else {
         user_config_path()
     }
 }
 
-// 版本只属于磁盘格式，写入时始终使用当前支持的版本。
-#[derive(Debug, Clone, Copy, Default)]
-struct Version1;
-
-impl Serialize for Version1 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u32(1)
+pub(crate) fn socket_path(system: bool) -> PathBuf {
+    if system {
+        SYSTEM_SOCKET_PATH.into()
+    } else {
+        user_socket_path()
     }
 }
 
-impl<'de> Deserialize<'de> for Version1 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match u32::deserialize(deserializer)? {
-            1 => Ok(Self),
-            n => Err(de::Error::custom(tr_fmt!(
-                "Unsupported config version {n}. Set version to 1",
-                "不支持配置版本 {n}，请设置 version 为 1"
-            ))),
-        }
+pub fn default_socket_path() -> PathBuf {
+    socket_path(is_root())
+}
+pub fn default_config_path() -> PathBuf {
+    config_path(is_root())
+}
+
+fn version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    match u32::deserialize(deserializer)? {
+        1 => Ok(1),
+        n => Err(de::Error::custom(msg::version(n))),
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct YamlConfig {
-    version: Version1,
+    #[serde(deserialize_with = "version")]
+    version: u32,
     pub listen: String,
     pub host_key: PathBuf,
     pub client_key: PathBuf,
@@ -127,20 +118,14 @@ where
         type Value = BTreeMap<String, T>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(t(
-                "a mapping keyed by username or target slug",
-                "以用户名或目标标识为键的映射",
-            ))
+            f.write_str(msg::mapping())
         }
 
         fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut entries = BTreeMap::new();
             while let Some(name) = map.next_key::<String>()? {
                 if entries.contains_key(&name) {
-                    return Err(de::Error::custom(tr_fmt!(
-                        "Found duplicate name {name:?}. Merge the entries with this name",
-                        "名称 {name:?} 重复，请合并同名配置"
-                    )));
+                    return Err(de::Error::custom(msg::duplicate(format_args!("{name:?}"))));
                 }
                 entries.insert(name, map.next_value()?);
             }
@@ -216,13 +201,14 @@ pub struct LoadedConfig {
     pub client_key: PathBuf,
     pub socket: PathBuf,
     pub socket_mode: u32,
-    pub users: BTreeMap<String, LoadedUser>,
-    pub targets: BTreeMap<String, LoadedTarget>,
+    pub users: BTreeMap<Arc<str>, Arc<LoadedUser>>,
+    pub targets: BTreeMap<Arc<str>, Arc<LoadedTarget>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedUser {
-    pub keys: Vec<LoadedKey>,
+    pub keys: Arc<Vec<Arc<LoadedKey>>>,
+    pub(crate) index: Arc<FxHashMap<KeyData, usize>>,
     pub targets: BTreeMap<String, LoadedGrant>,
 }
 
@@ -271,121 +257,212 @@ impl LoadedUser {
         self.keys.is_empty() && self.targets.is_empty()
     }
 
-    fn yaml_targets(&self) -> Vec<TargetGrantConfig> {
-        self.targets
-            .iter()
-            .map(|(target, grant)| match grant {
-                LoadedGrant {
-                    username: None,
-                    expires_at: None,
-                } => TargetGrantConfig::Target(target.clone()),
-                _ => TargetGrantConfig::Detailed {
-                    target: target.clone(),
-                    username: grant.username.clone(),
-                    expires_at: grant.expires_at,
-                },
-            })
-            .collect()
+    pub(crate) fn find(&self, data: &KeyData) -> Option<&Arc<LoadedKey>> {
+        self.keys.get(*self.index.get(data)?)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedKey {
-    pub username: String,
-    pub id: String,
-    pub label: String,
-    pub public_key: String,
-    pub fingerprint: String,
-    pub algorithm: String,
+    pub(crate) view: KeyView,
     pub key_data: KeyData,
-    pub created_at: Option<i64>,
+    yaml: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct LoadedTarget {
-    pub slug: String,
-    pub host: String,
-    pub port: u16,
-    pub username: String,
-    pub host_key: String,
-    pub host_key_fingerprint: String,
-    pub parsed_host_key: PublicKey,
-    pub client_config: Arc<client::Config>,
-}
-
-impl PartialEq for LoadedTarget {
-    fn eq(&self, other: &Self) -> bool {
-        self.slug == other.slug
-            && self.host == other.host
-            && self.port == other.port
-            && self.username == other.username
-            && self.host_key == other.host_key
-            && self.host_key_fingerprint == other.host_key_fingerprint
+impl std::ops::Deref for LoadedKey {
+    type Target = KeyView;
+    fn deref(&self) -> &KeyView {
+        &self.view
     }
 }
 
-impl Eq for LoadedTarget {}
-
-impl LoadedConfig {
-    pub fn to_yaml(&self) -> YamlConfig {
-        let users = self
-            .users
-            .iter()
-            .map(|(name, user)| {
-                let keys = user
-                    .keys
-                    .iter()
-                    .map(|key| KeyConfig {
-                        id: Some(key.id.clone()),
-                        label: key.label.clone(),
-                        public_key: key.public_key.clone(),
-                        created_at: key.created_at,
-                    })
-                    .collect();
-                (
-                    name.clone(),
-                    UserConfig {
-                        keys,
-                        targets: user.yaml_targets(),
-                    },
-                )
-            })
-            .collect();
-        let targets = self
-            .targets
-            .iter()
-            .map(|(slug, target)| {
-                (
-                    slug.clone(),
-                    TargetConfig {
-                        host: target.host.clone(),
-                        port: target.port,
-                        username: target.username.clone(),
-                        host_key: target.host_key.clone(),
-                    },
-                )
-            })
-            .collect();
-        YamlConfig {
-            version: Version1,
-            listen: self.listen.clone(),
-            host_key: self.host_key.clone(),
-            client_key: self.client_key.clone(),
-            socket: self.socket.clone(),
-            socket_mode: format!("{:04o}", self.socket_mode),
-            users,
-            targets,
+impl LoadedKey {
+    // Key records are immutable, so edits to a grant never format keys again.
+    pub(crate) fn new(
+        username: &str,
+        id: String,
+        label: String,
+        key: NormalizedKey,
+        created_at: Option<i64>,
+    ) -> Self {
+        let mut yaml = format!(
+            "    - id: {}\n      label: {}\n      public_key: {}\n",
+            scalar(&id),
+            scalar(&label),
+            key.public_key
+        );
+        if let Some(time) = created_at {
+            writeln!(yaml, "      created_at: {time}").unwrap();
+        }
+        let view = KeyView {
+            username: username.into(),
+            id,
+            label,
+            public_key: key.public_key,
+            fingerprint: key.fingerprint,
+            algorithm: key.algorithm,
+            created_at,
+        };
+        Self {
+            view,
+            key_data: key.key.key_data().clone(),
+            yaml,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadedTarget {
+    pub(crate) view: TargetView,
+    pub parsed_host_key: PublicKey,
+    pub client_config: Arc<client::Config>,
+}
+
+impl std::ops::Deref for LoadedTarget {
+    type Target = TargetView;
+    fn deref(&self) -> &TargetView {
+        &self.view
+    }
+}
+
+impl LoadedTarget {
+    pub(crate) fn new(
+        slug: &str,
+        host: String,
+        port: u16,
+        username: String,
+        key: NormalizedKey,
+    ) -> Self {
+        let view = TargetView {
+            slug: slug.into(),
+            host,
+            port,
+            username,
+            host_key: key.public_key,
+            host_key_fingerprint: key.fingerprint,
+        };
+        Self {
+            view,
+            client_config: client_config_for(&key.key.algorithm()),
+            parsed_host_key: key.key,
+        }
+    }
+}
+
+impl PartialEq for LoadedTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+    }
+}
+impl Eq for LoadedTarget {}
+
+// Conservative plain scalars keep the common case allocation-free. YAML also
+// treats NEL and Unicode separators as line breaks, even inside quotes.
+fn scalar(text: &str) -> Cow<'_, str> {
+    if text == "*" {
+        return "'*'".into();
+    }
+    if text.starts_with(|c: char| c.is_alphabetic() || c == '/' || c == '_')
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-".contains(c))
+        && !["true", "false", "null"]
+            .iter()
+            .any(|s| text.eq_ignore_ascii_case(s))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if matches!(
+            c,
+            '"' | '\\' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+        ) || c.is_control()
+        {
+            write!(out, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out.into()
+}
+
+fn address(text: &str) -> Cow<'_, str> {
+    if text.contains(':')
+        && !text.starts_with('[')
+        && !text.ends_with(':')
+        && !text.contains(char::is_whitespace)
+    {
+        Cow::Borrowed(text)
+    } else {
+        scalar(text)
+    }
+}
+
+impl LoadedConfig {
+    pub fn to_yaml(&self) -> YamlConfig {
+        serde_yaml_ng::from_str(&self.yaml()).expect("validated configuration")
+    }
+
+    fn yaml(&self) -> String {
+        let mut out = String::with_capacity(256 + self.users.len() * 224);
+        // Listen addresses, hosts and OpenSSH keys are validated on load.
+        writeln!(out, "version: 1\nlisten: {}\nhost_key: {}\nclient_key: {}\nsocket: {}\nsocket_mode: '{:04o}'",
+            address(&self.listen),
+            scalar(&self.host_key.to_string_lossy()), scalar(&self.client_key.to_string_lossy()),
+            scalar(&self.socket.to_string_lossy()), self.socket_mode).unwrap();
+        let empty = |yes| if yes { " {}" } else { "" };
+        writeln!(out, "users:{}", empty(self.users.is_empty())).unwrap();
+        for (name, user) in &self.users {
+            writeln!(
+                out,
+                "  {}:\n    keys:{}",
+                scalar(name),
+                if user.keys.is_empty() { " []" } else { "" }
+            )
+            .unwrap();
+            for key in user.keys.iter() {
+                out.push_str(&key.yaml);
+            }
+            if !user.targets.is_empty() {
+                out.push_str("    targets:\n");
+            }
+            for (slug, grant) in &user.targets {
+                let prefix = if grant.username.is_none() && grant.expires_at.is_none() {
+                    ""
+                } else {
+                    "target: "
+                };
+                writeln!(out, "    - {prefix}{}", scalar(slug)).unwrap();
+                if let Some(name) = &grant.username {
+                    writeln!(out, "      username: {}", scalar(name)).unwrap();
+                }
+                if let Some(time) = grant.expires_at {
+                    writeln!(out, "      expires_at: {time}").unwrap();
+                }
+            }
+        }
+        writeln!(out, "targets:{}", empty(self.targets.is_empty())).unwrap();
+        for (slug, target) in &self.targets {
+            writeln!(
+                out,
+                "  {}:\n    host: {}\n    port: {}\n    username: {}\n    host_key: {}",
+                scalar(slug),
+                address(&target.host),
+                target.port,
+                scalar(&target.username),
+                target.host_key
+            )
+            .unwrap();
+        }
+        out
+    }
+}
+
 pub fn validate_listen(listen: &str) -> Result<()> {
-    let invalid = || {
-        anyhow!(tr_fmt!(
-            "Invalid listen address {listen:?}. Specify a host and port, such as 127.0.0.1:2222 or [::1]:2222",
-            "监听地址 {listen:?} 无效，请填写主机和端口，例如 127.0.0.1:2222 或 [::1]:2222"
-        ))
-    };
+    let invalid = || anyhow!(msg::listen(format_args!("{listen:?}")));
     let port = if let Ok(address) = listen.parse::<SocketAddr>() {
         address.port()
     } else {
@@ -401,60 +478,32 @@ pub fn validate_listen(listen: &str) -> Result<()> {
 fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
     validate_ssh_username(username).map_err(anyhow::Error::msg)?;
     let mut ids = BTreeSet::new();
-    let mut fingerprints = BTreeSet::new();
+    let mut index_map = FxHashMap::default();
     let mut keys = Vec::with_capacity(user.keys.len());
     for (index, key) in user.keys.into_iter().enumerate() {
-        let label = validate_label(&key.label).map_err(|err| {
-            anyhow!(tr_fmt!(
-                "Invalid label for public key {}. {err}",
-                "第 {} 个公钥的标签无效。{err}",
-                index + 1
-            ))
-        })?;
-        let normalized = normalize_public_key(&key.public_key).map_err(|err| {
-            anyhow!(tr_fmt!(
-                "Invalid public key '{label}'. {err}",
-                "公钥「{label}」无效。{err}"
-            ))
-        })?;
+        let label =
+            validate_label(&key.label).map_err(|err| anyhow!(msg::label(&err, index + 1)))?;
+        let normalized = normalize_public_key(&key.public_key)
+            .map_err(|err| anyhow!(msg::public_key(&label, &err)))?;
         ensure!(
-            fingerprints.insert(normalized.fingerprint.clone()),
-            tr_fmt!(
-                "Found duplicate public key {}. Keep only one entry",
-                "公钥 {} 重复，请只保留一条记录",
-                normalized.fingerprint
-            )
+            index_map
+                .insert(normalized.key.key_data().clone(), index)
+                .is_none(),
+            msg::duplicate_key(&normalized.fingerprint)
         );
-        let id = match key.id {
-            Some(id) => {
-                ensure!(
-                    !id.trim().is_empty() && !id.contains(char::is_control),
-                    tr_fmt!(
-                        "Give public key '{label}' a nonempty ID without control characters",
-                        "请为公钥「{label}」填写非空标识并移除控制字符"
-                    )
-                );
-                id
-            }
-            None => normalized.default_id,
-        };
+        let id = key.id.unwrap_or_else(|| normalized.default_id.clone());
         ensure!(
-            ids.insert(id.clone()),
-            tr_fmt!(
-                "Found duplicate key ID {id}. Assign a unique ID to each public key",
-                "公钥标识 {id} 重复，请为每个公钥设置不同的 id"
-            )
+            !id.trim().is_empty() && !id.contains(char::is_control),
+            msg::key_id(&label)
         );
-        keys.push(LoadedKey {
-            username: username.into(),
+        ensure!(ids.insert(id.clone()), msg::duplicate_id(&id));
+        keys.push(Arc::new(LoadedKey::new(
+            username,
             id,
             label,
-            public_key: normalized.public_key,
-            fingerprint: normalized.fingerprint,
-            algorithm: normalized.algorithm,
-            key_data: normalized.key.key_data().clone(),
-            created_at: key.created_at,
-        });
+            normalized,
+            key.created_at,
+        )));
     }
     let mut targets = BTreeMap::new();
     for grant in user.targets {
@@ -474,17 +523,11 @@ fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
             .map_err(anyhow::Error::msg)?;
         ensure!(
             !targets.contains_key(&target),
-            tr_fmt!(
-                "Duplicate target grant {target:?}. Keep only one entry",
-                "目标授权 {target:?} 重复，请只保留一条记录"
-            )
+            msg::duplicate_grant(format_args!("{target:?}"))
         );
         ensure!(
             expires_at.is_none_or(|expiry| expiry > 0),
-            tr_fmt!(
-                "Grant for {target} requires a positive Unix timestamp in expires_at",
-                "目标 {target} 的授权到期时间 expires_at 须为正整数 Unix 时间戳"
-            )
+            msg::expires(&target)
         );
         targets.insert(
             target,
@@ -494,13 +537,19 @@ fn load_user(username: &str, user: UserConfig) -> Result<LoadedUser> {
             },
         );
     }
-    Ok(LoadedUser { keys, targets })
+    Ok(LoadedUser {
+        keys: Arc::new(keys),
+        targets,
+        index: Arc::new(index_map),
+    })
 }
 
 pub fn client_config_for(algorithm: &Algorithm) -> Arc<client::Config> {
     let mut config = client::Config {
         nodelay: true,
-        channel_buffer_size: 32,
+        channel_buffer_size: 256,
+        window_size: 8 * 1024 * 1024,
+        maximum_packet_size: 32768,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
         inactivity_timeout: Some(Duration::from_secs(3600)),
@@ -522,22 +571,8 @@ fn load_target(slug: &str, target: TargetConfig) -> Result<LoadedTarget> {
     let host = validate_host(&target.host).map_err(anyhow::Error::msg)?;
     let port = validate_port(target.port).map_err(anyhow::Error::msg)?;
     let username = validate_remote_username(&target.username).map_err(anyhow::Error::msg)?;
-    let key = normalize_public_key(&target.host_key).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Invalid host key in host_key. {err}",
-            "主机公钥 host_key 无效。{err}"
-        ))
-    })?;
-    Ok(LoadedTarget {
-        slug: slug.into(),
-        host,
-        port,
-        username,
-        host_key: key.public_key,
-        host_key_fingerprint: key.fingerprint,
-        client_config: client_config_for(&key.key.algorithm()),
-        parsed_host_key: key.key,
-    })
+    let key = normalize_public_key(&target.host_key).map_err(|err| anyhow!(msg::host_key(&err)))?;
+    Ok(LoadedTarget::new(slug, host, port, username, key))
 }
 
 fn resolve(path: &Path, yaml: YamlConfig) -> Result<LoadedConfig> {
@@ -547,10 +582,7 @@ fn resolve(path: &Path, yaml: YamlConfig) -> Result<LoadedConfig> {
     let resolve_path = |name: &str, value: &Path| -> Result<PathBuf> {
         ensure!(
             !value.as_os_str().is_empty() && !value.as_os_str().as_encoded_bytes().contains(&0),
-            tr_fmt!(
-                "Specify a valid file path for {name}",
-                "请为 {name} 指定有效的文件路径"
-            )
+            msg::path(name)
         );
         Ok(parent.join(value))
     };
@@ -558,23 +590,15 @@ fn resolve(path: &Path, yaml: YamlConfig) -> Result<LoadedConfig> {
     let socket_mode = parse_socket_mode(&yaml.socket_mode).map_err(anyhow::Error::msg)?;
     let mut users = BTreeMap::new();
     for (name, user) in yaml.users {
-        let user = load_user(&name, user).map_err(|err| {
-            anyhow!(tr_fmt!(
-                "Invalid configuration for user {name:?}. {err}",
-                "用户 {name:?} 的配置无效。{err}"
-            ))
-        })?;
-        users.insert(name, user);
+        let user = load_user(&name, user)
+            .map_err(|err| anyhow!(msg::user(format_args!("{name:?}"), &err)))?;
+        users.insert(Arc::from(name), Arc::new(user));
     }
     let mut targets = BTreeMap::new();
     for (slug, config) in yaml.targets {
-        let target = load_target(&slug, config).map_err(|err| {
-            anyhow!(tr_fmt!(
-                "Invalid configuration for target {slug:?}. {err}",
-                "目标 {slug:?} 的配置无效。{err}"
-            ))
-        })?;
-        targets.insert(slug, target);
+        let target = load_target(&slug, config)
+            .map_err(|err| anyhow!(msg::target(format_args!("{slug:?}"), &err)))?;
+        targets.insert(Arc::from(slug), Arc::new(target));
     }
     Ok(LoadedConfig {
         path: path.into(),
@@ -590,135 +614,44 @@ fn resolve(path: &Path, yaml: YamlConfig) -> Result<LoadedConfig> {
 
 pub fn load_config(path: &Path) -> Result<LoadedConfig> {
     let path = std::path::absolute(path)?;
-    let bytes = fs::read(&path).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot read config file {}. Check the path and read permissions. {err}",
-            "无法读取配置文件 {}，请检查路径和读取权限。{err}",
-            path.display()
-        ))
-    })?;
-    let yaml = serde_yaml_ng::from_slice(&bytes).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot parse config file {}. Check the YAML syntax and fields. {err}",
-            "无法解析配置文件 {}，请检查 YAML 格式和字段。{err}",
-            path.display()
-        ))
-    })?;
-    resolve(&path, yaml).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Invalid config file {}. {err}",
-            "配置文件 {} 无效。{err}",
-            path.display()
-        ))
-    })
+    let bytes = fs::read(&path).map_err(|err| anyhow!(msg::read(&err, path.display())))?;
+    let yaml = serde_yaml_ng::from_slice(&bytes)
+        .map_err(|err| anyhow!(msg::parse(&err, path.display())))?;
+    resolve(&path, yaml).map_err(|err| anyhow!(msg::invalid(&err, path.display())))
 }
 
 pub fn save_config_atomic(path: &Path, config: &YamlConfig) -> Result<()> {
-    save_yaml_atomic(path, config)
+    let path = std::path::absolute(path)?;
+    let yaml = serde_yaml_ng::to_string(config)
+        .map_err(|err| anyhow!(msg::generate(&err, path.display())))?;
+    save(&path, &yaml, true).map(drop)
 }
 
 pub fn save_loaded_config_atomic(path: &Path, config: &LoadedConfig) -> Result<()> {
-    #[derive(Serialize)]
-    struct ConfigView<'a> {
-        version: Version1,
-        listen: &'a str,
-        host_key: &'a Path,
-        client_key: &'a Path,
-        socket: &'a Path,
-        socket_mode: String,
-        users: BTreeMap<&'a str, UserView<'a>>,
-        targets: BTreeMap<&'a str, TargetView<'a>>,
-    }
-
-    #[derive(Serialize)]
-    struct UserView<'a> {
-        keys: Vec<KeyView<'a>>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        targets: Vec<TargetGrantConfig>,
-    }
-
-    #[derive(Serialize)]
-    struct KeyView<'a> {
-        id: &'a str,
-        label: &'a str,
-        public_key: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        created_at: Option<i64>,
-    }
-
-    #[derive(Serialize)]
-    struct TargetView<'a> {
-        host: &'a str,
-        port: u16,
-        username: &'a str,
-        host_key: &'a str,
-    }
-
-    let users = config
-        .users
-        .iter()
-        .map(|(name, user)| {
-            let keys = user
-                .keys
-                .iter()
-                .map(|key| KeyView {
-                    id: &key.id,
-                    label: &key.label,
-                    public_key: &key.public_key,
-                    created_at: key.created_at,
-                })
-                .collect();
-            (
-                name.as_str(),
-                UserView {
-                    keys,
-                    targets: user.yaml_targets(),
-                },
-            )
-        })
-        .collect();
-    let targets = config
-        .targets
-        .iter()
-        .map(|(slug, target)| {
-            let target = TargetView {
-                host: &target.host,
-                port: target.port,
-                username: &target.username,
-                host_key: &target.host_key,
-            };
-            (slug.as_str(), target)
-        })
-        .collect();
-    let view = ConfigView {
-        version: Version1,
-        listen: &config.listen,
-        host_key: &config.host_key,
-        client_key: &config.client_key,
-        socket: &config.socket,
-        socket_mode: format!("{:04o}", config.socket_mode),
-        users,
-        targets,
-    };
-    save_yaml_atomic(path, &view)
+    save_loaded(path, config, true).map(drop)
 }
 
-fn save_yaml_atomic(path: &Path, config: &impl Serialize) -> Result<()> {
+pub(crate) fn save_loaded(path: &Path, config: &LoadedConfig, sync: bool) -> Result<fs::File> {
     let path = std::path::absolute(path)?;
-    let yaml = serde_yaml_ng::to_string(config).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot generate config file {}. Check the configuration fields. {err}",
-            "无法生成配置文件 {}，请检查配置字段。{err}",
-            path.display()
-        ))
-    })?;
-    write_file_atomic(&path, yaml.as_bytes(), true).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot save config file {}. Check directory permissions and available disk space. {err}",
-            "无法保存配置文件 {}，请检查目录权限和可用空间。{err}",
-            path.display()
-        ))
-    })
+    for file in [&config.host_key, &config.client_key, &config.socket] {
+        ensure!(
+            file.to_str().is_some(),
+            msg::generate("path contains invalid UTF-8 characters", path.display())
+        );
+    }
+    save(&path, &config.yaml(), sync)
+}
+
+fn save(path: &Path, yaml: &str, sync: bool) -> Result<fs::File> {
+    atomic(path, yaml.as_bytes(), true, 0o600, sync)
+        .map_err(|err| anyhow!(msg::save(&err, path.display())))
+}
+
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
 }
 
 pub fn write_file_atomic(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {
@@ -731,6 +664,16 @@ pub(crate) fn write_file_atomic_with_mode(
     overwrite: bool,
     mode: u32,
 ) -> io::Result<()> {
+    atomic(path, bytes, overwrite, mode, true).map(drop)
+}
+
+fn atomic(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    mode: u32,
+    sync: bool,
+) -> io::Result<fs::File> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -739,10 +682,7 @@ pub(crate) fn write_file_atomic_with_mode(
     })?;
     if mode == 0o600 {
         // The default user config and socket can share this directory.
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        private_dir(parent)?;
     } else {
         fs::create_dir_all(parent)?;
     }
@@ -755,7 +695,9 @@ pub(crate) fn write_file_atomic_with_mode(
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         if overwrite {
             fs::rename(&tmp, path)
         } else {
@@ -766,20 +708,12 @@ pub(crate) fn write_file_atomic_with_mode(
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result
+    result.map(|_| file)
 }
 
 pub fn sample_config_yaml(listen: &str, socket: &Path) -> String {
     let config = default_config(listen, socket);
-    let yaml = serde_yaml_ng::to_string(&config).unwrap_or_else(|_| {
-        panic!(
-            "{}",
-            t(
-                "Sample config paths must be valid UTF-8",
-                "示例配置路径须为有效的 UTF-8 文本",
-            )
-        )
-    });
+    let yaml = serde_yaml_ng::to_string(&config).unwrap_or_else(|_| panic!("{}", msg::sample()));
     tr_fmt!(
         "# Relative paths resolve from the config directory. Missing keys are generated on first startup.\n{yaml}\n\
         # Under users, add keys by username. Each key requires label and public_key.\n\
@@ -796,7 +730,7 @@ pub fn sample_config_yaml(listen: &str, socket: &Path) -> String {
 
 pub fn default_config(listen: &str, socket: &Path) -> YamlConfig {
     YamlConfig {
-        version: Version1,
+        version: 1,
         listen: listen.into(),
         host_key: "keys/ssh-host-ed25519".into(),
         client_key: "keys/ssh-client-ed25519".into(),
@@ -805,4 +739,28 @@ pub fn default_config(listen: &str, socket: &Path) -> YamlConfig {
         users: BTreeMap::new(),
         targets: BTreeMap::new(),
     }
+}
+
+messages! {
+    version(n) => "Unsupported config version {n}. Set version to 1", "不支持配置版本 {n}，请设置 version 为 1";
+    mapping => "a mapping keyed by username or target slug", "以用户名或目标标识为键的映射";
+    duplicate(name) => "Found duplicate name {name}. Merge the entries with this name", "名称 {name} 重复，请合并同名配置";
+    listen(listen) => "Invalid listen address {listen}. Specify a host and port, such as 127.0.0.1:2222 or [::1]:2222", "监听地址 {listen} 无效，请填写主机和端口，例如 127.0.0.1:2222 或 [::1]:2222";
+    label(err, index) => "Invalid label for public key {index}. {err}", "第 {index} 个公钥的标签无效。{err}";
+    public_key(label, err) => "Invalid public key '{label}'. {err}", "公钥「{label}」无效。{err}";
+    duplicate_key(fingerprint) => "Found duplicate public key {fingerprint}. Keep only one entry", "公钥 {fingerprint} 重复，请只保留一条记录";
+    key_id(label) => "Give public key '{label}' a nonempty ID without control characters", "请为公钥「{label}」填写非空标识并移除控制字符";
+    duplicate_id(id) => "Found duplicate key ID {id}. Assign a unique ID to each public key", "公钥标识 {id} 重复，请为每个公钥设置不同的 id";
+    duplicate_grant(target) => "Duplicate target grant {target}. Keep only one entry", "目标授权 {target} 重复，请只保留一条记录";
+    expires(target) => "Grant for {target} requires a positive Unix timestamp in expires_at", "目标 {target} 的授权到期时间 expires_at 须为正整数 Unix 时间戳";
+    host_key(err) => "Invalid host key in host_key. {err}", "主机公钥 host_key 无效。{err}";
+    path(name) => "Specify a valid file path for {name}", "请为 {name} 指定有效的文件路径";
+    user(name, err) => "Invalid configuration for user {name}. {err}", "用户 {name} 的配置无效。{err}";
+    target(slug, err) => "Invalid configuration for target {slug}. {err}", "目标 {slug} 的配置无效。{err}";
+    read(err, path) => "Cannot read config file {path}. Check the path and read permissions. {err}", "无法读取配置文件 {path}，请检查路径和读取权限。{err}";
+    parse(err, path) => "Cannot parse config file {path}. Check the YAML syntax and fields. {err}", "无法解析配置文件 {path}，请检查 YAML 格式和字段。{err}";
+    invalid(err, path) => "Invalid config file {path}. {err}", "配置文件 {path} 无效。{err}";
+    generate(err, path) => "Cannot generate config file {path}. Check the configuration fields. {err}", "无法生成配置文件 {path}，请检查配置字段。{err}";
+    save(err, path) => "Cannot save config file {path}. Check directory permissions and available disk space. {err}", "无法保存配置文件 {path}，请检查目录权限和可用空间。{err}";
+    sample => "Sample config paths must be valid UTF-8", "示例配置路径须为有效的 UTF-8 文本";
 }

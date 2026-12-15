@@ -1,6 +1,4 @@
-use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +11,6 @@ use russh::{
 };
 
 use crate::config::write_file_atomic;
-use crate::tr_fmt;
 
 pub struct GatewayKeys {
     pub client_public_key: String,
@@ -25,40 +22,17 @@ pub struct GatewayKeys {
 
 fn load_key(path: &Path) -> Result<PrivateKey> {
     let path = std::path::absolute(path)?;
-    let exists = path.try_exists().map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot check SSH key {}. Check directory permissions. {err}",
-            "无法检查 SSH 密钥 {}，请检查目录权限。{err}",
-            path.display()
-        ))
-    })?;
+    let exists = path
+        .try_exists()
+        .map_err(|err| anyhow!(msg::check_key(&err, path.display())))?;
     if !exists {
-        let parent = path.parent().ok_or_else(|| {
-            anyhow!(tr_fmt!(
-                "Specify a file name for SSH key {}",
-                "请为 SSH 密钥 {} 指定文件名",
-                path.display()
-            ))
-        })?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|err| {
-                anyhow!(tr_fmt!(
-                    "Cannot create key directory {}. Check write permissions. {err}",
-                    "无法创建密钥目录 {}，请检查写入权限。{err}",
-                    parent.display()
-                ))
-            })?;
-        let generation_error = |err: &dyn std::fmt::Display| {
-            anyhow!(tr_fmt!(
-                "Cannot generate SSH key {} ({}). Check directory write permissions and look for a file with the same name",
-                "生成 SSH 密钥 {} 失败（{}），请检查目录写入权限和同名文件",
-                path.display(),
-                err
-            ))
-        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!(msg::filename(path.display())))?;
+        crate::config::private_dir(parent)
+            .map_err(|err| anyhow!(msg::key_directory(&err, parent.display())))?;
+        let generation_error =
+            |err: &dyn std::fmt::Display| anyhow!(msg::generate(path.display(), err));
         let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519)
             .map_err(|err| generation_error(&err))?;
         let encoded = key
@@ -73,13 +47,8 @@ fn load_key(path: &Path) -> Result<PrivateKey> {
             Err(err) => return Err(generation_error(&err)),
         }
     }
-    russh::keys::load_secret_key(&path, None).map_err(|err| {
-        anyhow!(tr_fmt!(
-            "Cannot read SSH private key {}. Check read permissions and use an unencrypted private key. {err}",
-            "无法读取 SSH 私钥 {}，请检查读取权限并使用未加密的私钥。{err}",
-            path.display()
-        ))
-    })
+    russh::keys::load_secret_key(&path, None)
+        .map_err(|err| anyhow!(msg::read_key(&err, path.display())))
 }
 
 impl GatewayKeys {
@@ -105,7 +74,9 @@ impl GatewayKeys {
             auth_rejection_time_initial: Some(Duration::ZERO),
             inactivity_timeout: Some(Duration::from_secs(3600)),
             nodelay: true,
-            channel_buffer_size: 32,
+            channel_buffer_size: 256,
+            window_size: 8 * 1024 * 1024,
+            maximum_packet_size: 32768,
             ..Default::default()
         })
     }
@@ -115,9 +86,18 @@ impl GatewayKeys {
     }
 }
 
+messages! {
+    check_key(err, path) => "Cannot check SSH key {path}. Check directory permissions. {err}", "无法检查 SSH 密钥 {path}，请检查目录权限。{err}";
+    filename(path) => "Specify a file name for SSH key {path}", "请为 SSH 密钥 {path} 指定文件名";
+    key_directory(err, path) => "Cannot create key directory {path}. Check write permissions. {err}", "无法创建密钥目录 {path}，请检查写入权限。{err}";
+    generate(path, err) => "Cannot generate SSH key {path} ({err}). Check directory write permissions and look for a file with the same name", "生成 SSH 密钥 {path} 失败（{err}），请检查目录写入权限和同名文件";
+    read_key(err, path) => "Cannot read SSH private key {path}. Check read permissions and use an unencrypted private key. {err}", "无法读取 SSH 私钥 {path}，请检查读取权限并使用未加密的私钥。{err}";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use uuid::Uuid;
 
     #[test]

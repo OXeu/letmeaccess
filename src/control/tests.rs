@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::*;
 use crate::config::{default_config, load_config, save_config_atomic};
 use crate::keys::GatewayKeys;
+use crate::protocol::read_frame;
 
 async fn exchange(state: &GatewayState, request: &[u8]) -> Response {
     let mut bytes = Vec::new();
@@ -58,12 +59,26 @@ async fn one_response_per_request_and_frame_and_state_errors() {
         .await
         .unwrap();
     let state = GatewayState::new(path, config, Arc::new(keys));
-    assert_eq!(
-        exchange(&state, b"{\"op\":\"status\"}\n{\"op\":\"reload\"}\n").await,
-        Response::Ok {
-            data: ResponseData::Status(state.status())
-        }
-    );
+    let mut bytes = Vec::new();
+    handle(
+        b"{\"op\":\"status\"}\n{\"op\":\"reload\"}\n".as_slice(),
+        &mut bytes,
+        &state,
+    )
+    .await;
+    let mut reader = bytes.as_slice();
+    for _ in 0..2 {
+        let Some(Response::Ok {
+            data: ResponseData::Status(status),
+        }) = read_frame(&mut reader).await.unwrap()
+        else {
+            panic!("expected status")
+        };
+        let mut expected = state.status();
+        expected.loaded_at = status.loaded_at;
+        assert_eq!(status, expected);
+    }
+    assert!(reader.is_empty());
     assert!(matches!(
         exchange(&state, b"{\"op\":\"test_target\",\"slug\":\"missing\"}\n").await,
         Response::Err {
@@ -197,6 +212,7 @@ async fn socket_lifecycle_and_response_edge_cases() {
         &Response::Ok {
             data: ResponseData::Status(oversized_status),
         },
+        &mut Frame::default(),
     )
     .await
     .unwrap();

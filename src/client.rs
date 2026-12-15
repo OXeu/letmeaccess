@@ -1,17 +1,12 @@
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::{io::BufReader, net::UnixStream, time::timeout};
 
-use crate::i18n::t;
-use crate::protocol::{
-    AccessGrantView, ErrorCode, GatewayKeyView, KeyView, Request, Response, ResponseData,
-    SessionView, StatusView, TargetTestResult, TargetView, UserSummary, VerifyResult, read_frame,
-    write_frame,
-};
-use crate::tr_fmt;
+use crate::protocol::{ErrorCode, Frame, Request, Response, ResponseData};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -23,15 +18,10 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable { socket, message } => f.write_str(&tr_fmt!(
-                "Cannot access control socket {}. {message}",
-                "无法访问控制套接字 {}。{message}",
-                socket.display()
-            )),
-            Self::Protocol(message) => f.write_str(&tr_fmt!(
-                "{message}. Check that the client and gateway versions match",
-                "{message}。请检查客户端和网关版本是否一致"
-            )),
+            Self::Unavailable { socket, message } => {
+                f.write_str(&msg::socket_error(message, socket.display()))
+            }
+            Self::Protocol(message) => f.write_str(&msg::protocol_error(message)),
             Self::Remote { message, .. } => f.write_str(message),
         }
     }
@@ -43,15 +33,27 @@ impl std::error::Error for ClientError {}
 pub struct GatewayClient {
     socket_path: PathBuf,
     timeout: Duration,
+    cached: Arc<Mutex<Option<Connection>>>,
 }
 
-macro_rules! rpc {
-    ($client:expr, $request:expr, $pattern:pat $(if $guard:expr)? => $value:expr, $message:expr $(,)?) => {
-        match $client.request($request).await? {
-            $pattern $(if $guard)? => Ok($value),
-            _ => Err($client.protocol_error($message)),
-        }
-    };
+struct Connection {
+    stream: BufReader<UnixStream>,
+    frame: Frame,
+    idle: Instant,
+}
+
+impl Connection {
+    fn reusable(&self) -> bool {
+        // A one-shot peer may already have closed. Never replay a request
+        // after sending it, even when reading its response fails.
+        self.idle.elapsed() < Duration::from_secs(9)
+            && self.stream.buffer().is_empty()
+            && self
+                .stream
+                .get_ref()
+                .try_read(&mut [0])
+                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+    }
 }
 
 impl GatewayClient {
@@ -59,6 +61,7 @@ impl GatewayClient {
         Self {
             socket_path,
             timeout: Duration::from_secs(10),
+            cached: Default::default(),
         }
     }
 
@@ -72,17 +75,11 @@ impl GatewayClient {
     }
 
     fn unavailable(&self, cause: impl fmt::Display) -> ClientError {
-        let mut message = tr_fmt!(
-            "{cause}. Make sure letmeaccessd is running, check socket permissions, and specify the correct path with --socket or LETMEACCESS_SOCK",
-            "{cause}。请确认 letmeaccessd 正在运行，检查套接字权限，并用 --socket 或 LETMEACCESS_SOCK 指定正确的路径"
-        );
+        let mut message = msg::unavailable(&cause);
         let socket = match std::path::absolute(&self.socket_path) {
             Ok(path) => path,
             Err(error) => {
-                message.push_str(&tr_fmt!(
-                    ". Cannot resolve the absolute path. {error}",
-                    "。无法解析绝对路径。{error}"
-                ));
+                message.push_str(&msg::absolute_path(&error));
                 self.socket_path.clone()
             }
         };
@@ -97,243 +94,66 @@ impl GatewayClient {
     }
 
     fn protocol_error(&self, detail: impl fmt::Display) -> ClientError {
-        ClientError::Protocol(tr_fmt!(
-            "Invalid message on control socket {}. {detail}",
-            "控制套接字 {} 的消息有误。{detail}",
-            self.socket_path.display()
-        ))
+        ClientError::Protocol(msg::invalid_message(&detail, self.socket_path.display()))
     }
 
-    async fn request(&self, request: Request) -> Result<ResponseData, ClientError> {
+    pub(crate) async fn request<T: TryFrom<ResponseData>>(
+        &self,
+        request: Request,
+        missing: &str,
+    ) -> Result<T, ClientError> {
         let exchange = async {
-            let mut stream = UnixStream::connect(&self.socket_path)
+            // Take ownership for the exchange. Cancellation or a bad frame discards
+            // the socket, and concurrent calls never share an in-flight response.
+            let cached = self.cached.lock().unwrap().take();
+            let mut conn = match cached {
+                Some(c) if c.reusable() => c,
+                _ => Connection {
+                    stream: BufReader::new(
+                        UnixStream::connect(&self.socket_path)
+                            .await
+                            .map_err(|e| self.unavailable(e))?,
+                    ),
+                    frame: Frame::default(),
+                    idle: Instant::now(),
+                },
+            };
+            conn.frame
+                .write(conn.stream.get_mut(), &request)
                 .await
-                .map_err(|err| self.unavailable(err))?;
-            write_frame(&mut stream, &request)
+                .map_err(|e| self.frame_error(e))?;
+            let response = conn
+                .frame
+                .read(&mut conn.stream)
                 .await
-                .map_err(|err| self.frame_error(err))?;
-            match read_frame(&mut BufReader::new(stream))
-                .await
-                .map_err(|err| self.frame_error(err))?
-            {
-                Some(Response::Ok { data }) => Ok(data),
+                .map_err(|e| self.frame_error(e))?;
+            let result = match response {
+                Some(Response::Ok { data }) => {
+                    Ok(T::try_from(data).map_err(|_| self.protocol_error(missing))?)
+                }
                 Some(Response::Err { code, message }) => Err(ClientError::Remote { code, message }),
-                None => Err(self.protocol_error(t(
-                    "The gateway closed the connection without a response",
-                    "网关关闭了连接，未返回响应",
-                ))),
-            }
+                None => {
+                    return Err(self.protocol_error(msg::closed()));
+                }
+            };
+            conn.idle = Instant::now();
+            *self.cached.lock().unwrap() = Some(conn);
+            result
         };
-        timeout(self.timeout, exchange).await.map_err(|_| {
-            self.unavailable(tr_fmt!(
-                "Request timed out after {} seconds. The outcome is unknown",
-                "请求超过 {} 秒，操作结果未知",
-                self.timeout.as_secs_f64()
-            ))
-        })?
+        timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| self.unavailable(msg::timeout(self.timeout.as_secs_f64())))?
     }
+}
 
-    pub async fn status(&self) -> Result<StatusView, ClientError> {
-        rpc!(
-            self, Request::Status, ResponseData::Status(status) => status,
-            t("Missing gateway status", "查询状态时未收到网关状态")
-        )
-    }
-
-    pub async fn gateway_key(&self) -> Result<GatewayKeyView, ClientError> {
-        rpc!(
-            self, Request::GatewayKey, ResponseData::GatewayKey(key) => key,
-            t("Missing gateway client public key", "未收到网关客户端公钥")
-        )
-    }
-
-    pub async fn reload(&self) -> Result<StatusView, ClientError> {
-        rpc!(
-            self, Request::Reload, ResponseData::Status(status) => status,
-            t("Missing gateway status after reload", "重新加载配置后未收到网关状态")
-        )
-    }
-
-    pub async fn list_users(&self) -> Result<Vec<UserSummary>, ClientError> {
-        rpc!(
-            self, Request::ListUsers, ResponseData::Users { users } => users,
-            t("Missing user list", "未收到用户列表")
-        )
-    }
-
-    pub async fn list_keys(&self, username: Option<&str>) -> Result<Vec<KeyView>, ClientError> {
-        let request = Request::ListKeys {
-            username: username.map(str::to_owned),
-        };
-        rpc!(
-            self, request, ResponseData::Keys { keys } => keys,
-            t("Missing public key list", "未收到公钥列表")
-        )
-    }
-
-    pub async fn add_key(
-        &self,
-        username: &str,
-        label: &str,
-        public_key: &str,
-        id: Option<&str>,
-    ) -> Result<KeyView, ClientError> {
-        let request = Request::AddKey {
-            username: username.into(),
-            label: label.into(),
-            public_key: public_key.into(),
-            id: id.map(str::to_owned),
-        };
-        rpc!(
-            self, request, ResponseData::Key { key } => key,
-            t("The gateway did not return the new public key", "未收到添加的公钥")
-        )
-    }
-
-    pub async fn remove_key(&self, username: &str, key: &str) -> Result<KeyView, ClientError> {
-        let request = Request::RemoveKey {
-            username: username.into(),
-            key: key.into(),
-        };
-        rpc!(
-            self, request, ResponseData::Key { key } => key,
-            t("The gateway did not return the removed public key", "未收到移除的公钥")
-        )
-    }
-
-    pub async fn list_access(
-        &self,
-        username: Option<&str>,
-    ) -> Result<Vec<AccessGrantView>, ClientError> {
-        let request = Request::ListAccess {
-            username: username.map(str::to_owned),
-        };
-        rpc!(
-            self, request, ResponseData::Access { grants } => grants,
-            t("Missing access grants", "未收到目标授权列表")
-        )
-    }
-
-    pub async fn grant_access(
-        &self,
-        username: &str,
-        targets: &[String],
-        remote_username: Option<&str>,
-        expires_at: Option<i64>,
-    ) -> Result<Vec<AccessGrantView>, ClientError> {
-        let request = Request::GrantAccess {
-            username: username.into(),
-            targets: targets.to_vec(),
-            remote_username: remote_username.map(str::to_owned),
-            expires_at,
-        };
-        rpc!(
-            self, request, ResponseData::Access { grants } => grants,
-            t("The gateway did not return the updated grants", "未收到更新的目标授权")
-        )
-    }
-
-    pub async fn revoke_access(
-        &self,
-        username: &str,
-        targets: &[String],
-    ) -> Result<Vec<AccessGrantView>, ClientError> {
-        let request = Request::RevokeAccess {
-            username: username.into(),
-            targets: targets.to_vec(),
-        };
-        rpc!(
-            self, request, ResponseData::Access { grants } => grants,
-            t("The gateway did not return the revoked grants", "未收到撤销的目标授权")
-        )
-    }
-
-    pub async fn list_targets(&self) -> Result<Vec<TargetView>, ClientError> {
-        rpc!(
-            self, Request::ListTargets, ResponseData::Targets { targets } => targets,
-            t("Missing target list", "未收到目标列表")
-        )
-    }
-
-    pub async fn add_target(
-        &self,
-        slug: &str,
-        host: &str,
-        port: u16,
-        username: &str,
-        host_key: &str,
-    ) -> Result<TargetView, ClientError> {
-        let request = Request::AddTarget {
-            slug: slug.into(),
-            host: host.into(),
-            port,
-            username: username.into(),
-            host_key: host_key.into(),
-        };
-        rpc!(
-            self, request, ResponseData::Target { target } => target,
-            t("The gateway did not return the new target", "未收到添加的目标")
-        )
-    }
-
-    pub async fn remove_target(&self, slug: &str) -> Result<TargetView, ClientError> {
-        let request = Request::RemoveTarget { slug: slug.into() };
-        rpc!(
-            self, request, ResponseData::Target { target } => target,
-            t("The gateway did not return the removed target", "未收到移除的目标")
-        )
-    }
-
-    pub async fn test_target(&self, slug: &str) -> Result<TargetTestResult, ClientError> {
-        let request = Request::TestTarget { slug: slug.into() };
-        rpc!(
-            self, request, ResponseData::TargetTest(result) => result,
-            t("Missing target connection test result", "未收到目标连接测试结果")
-        )
-    }
-
-    pub async fn verify(
-        &self,
-        username: &str,
-        public_key: &str,
-        target: Option<&str>,
-    ) -> Result<VerifyResult, ClientError> {
-        let request = Request::Verify {
-            username: username.into(),
-            public_key: public_key.into(),
-            target: target.map(str::to_owned),
-        };
-        rpc!(
-            self, request, ResponseData::Verify(result) => result,
-            t("Missing authorization result", "未收到授权检查结果")
-        )
-    }
-
-    pub async fn list_sessions(&self) -> Result<Vec<SessionView>, ClientError> {
-        rpc!(
-            self, Request::ListSessions, ResponseData::Sessions { sessions } => sessions,
-            t("Missing session list", "未收到会话列表")
-        )
-    }
-
-    pub async fn kick_sessions(
-        &self,
-        session_id: Option<&str>,
-        username: Option<&str>,
-        target: Option<&str>,
-    ) -> Result<Vec<String>, ClientError> {
-        let request = Request::KickSessions {
-            session_id: session_id.map(str::to_owned),
-            username: username.map(str::to_owned),
-            target: target.map(str::to_owned),
-        };
-        rpc!(
-            self,
-            request,
-            ResponseData::Kicked { count, session_ids } if count == session_ids.len() => session_ids,
-            t("Incomplete list of disconnected sessions", "未收到完整的断开会话列表"),
-        )
-    }
+messages! {
+    socket_error(message, path) => "Cannot access control socket {path}. {message}", "无法访问控制套接字 {path}。{message}";
+    protocol_error(message) => "{message}. Check that the client and gateway versions match", "{message}。请检查客户端和网关版本是否一致";
+    unavailable(cause) => "{cause}. Make sure letmeaccessd is running, check socket permissions, and specify the correct path with --socket or LETMEACCESS_SOCK", "{cause}。请确认 letmeaccessd 正在运行，检查套接字权限，并用 --socket 或 LETMEACCESS_SOCK 指定正确的路径";
+    absolute_path(error) => ". Cannot resolve the absolute path. {error}", "。无法解析绝对路径。{error}";
+    invalid_message(detail, path) => "Invalid message on control socket {path}. {detail}", "控制套接字 {path} 的消息有误。{detail}";
+    closed => "The gateway closed the connection without a response", "网关关闭了连接，未返回响应";
+    timeout(seconds) => "Request timed out after {seconds} seconds. The outcome is unknown", "请求超过 {seconds} 秒，操作结果未知";
 }
 
 #[cfg(test)]
@@ -348,8 +168,9 @@ mod tests {
     use super::*;
     use crate::config::{load_config, sample_config_yaml};
     use crate::control::ControlServer;
+    use crate::i18n::t;
     use crate::keys::GatewayKeys;
-    use crate::protocol::MAX_FRAME_BYTES;
+    use crate::protocol::{MAX_FRAME_BYTES, read_frame, write_frame};
     use crate::state::GatewayState;
 
     struct SocketDir(PathBuf);
@@ -468,6 +289,46 @@ mod tests {
         ));
         stop.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sequential_requests_reuse_the_socket_after_remote_errors() {
+        let dir = SocketDir::new();
+        let client = dir.client().with_timeout(Duration::from_secs(1));
+        let listener = UnixListener::bind(client.socket_path()).unwrap();
+        let peer = async {
+            let mut stream = accept(&listener, Request::ListUsers).await;
+            write_frame(
+                &mut stream,
+                &Response::Err {
+                    code: ErrorCode::Internal,
+                    message: "test".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_eq!(
+                read_frame(&mut reader).await.unwrap(),
+                Some(Request::ListUsers)
+            );
+            write_frame(
+                reader.get_mut(),
+                &Response::Ok {
+                    data: ResponseData::Users { users: vec![] },
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let calls = async {
+            assert!(matches!(
+                client.list_users().await,
+                Err(ClientError::Remote { .. })
+            ));
+            assert!(client.list_users().await.unwrap().is_empty());
+        };
+        tokio::join!(peer, calls);
     }
 
     #[tokio::test]

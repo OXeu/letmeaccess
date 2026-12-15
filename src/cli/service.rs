@@ -2,16 +2,16 @@ use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
+use super::Output;
 use super::args::{InstallArgs, Service, ServiceArgs, UninstallArgs, UnitArgs};
-use super::commands::Output;
-use crate::{config, i18n::t, tr_fmt};
+use crate::{config, i18n::t};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,10 +34,7 @@ impl Scope {
             Self::User => config::absolute_env("XDG_CONFIG_HOME")
                 .or_else(|| config::absolute_env("HOME").map(|home| home.join(".config")))
                 .map(|dir| dir.join("systemd/user"))
-                .context(t(
-                    "Set XDG_CONFIG_HOME or HOME to an absolute path for user services",
-                    "请将 XDG_CONFIG_HOME 或 HOME 设为绝对路径以使用用户级服务",
-                )),
+                .context(msg::home()),
         }
     }
 
@@ -51,29 +48,18 @@ impl Scope {
             .output()
             .context(t("Cannot run systemctl", "无法运行 systemctl"))?;
         if !output.status.success() {
-            let action = args.join(" ");
-            let status = output.status;
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.trim();
-            bail!(tr_fmt!(
-                "systemctl {action} failed ({status}). {detail}",
-                "systemctl {action} 执行失败（{status}）。{detail}"
-            ));
+            bail!(msg::systemctl(args.join(" "), output.status, stderr.trim()));
         }
         Ok(())
     }
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)
-        .with_context(|| tr_fmt!("Cannot resolve path {}", "无法解析路径 {}", path.display()))?;
+    let path = std::path::absolute(path).with_context(|| msg::path(path.display()))?;
     ensure!(
         path.to_str().is_some_and(|s| !s.contains(char::is_control)),
-        tr_fmt!(
-            "Use a UTF-8 path without control characters for systemd. Invalid path {:?}",
-            "systemd 路径必须使用 UTF-8 编码且不能含控制字符。无效路径 {:?}",
-            path
-        )
+        msg::invalid_path(format_args!("{:?}", path))
     );
     Ok(path)
 }
@@ -114,10 +100,7 @@ fn daemon_binary(binary: Option<PathBuf>, installing: bool) -> Result<PathBuf> {
         return absolute(&path);
     }
     let sibling = env::current_exe()
-        .context(t(
-            "Cannot locate the current executable. Pass --binary",
-            "无法定位当前可执行文件，请使用 --binary 指定路径",
-        ))?
+        .context(msg::locate())?
         .with_file_name("letmeaccessd");
     if sibling.is_file() {
         return absolute(&sibling);
@@ -132,13 +115,7 @@ fn daemon_binary(binary: Option<PathBuf>, installing: bool) -> Result<PathBuf> {
     {
         return absolute(&path);
     }
-    ensure!(
-        !installing,
-        t(
-            "cannot find letmeaccessd; pass --binary",
-            "找不到 letmeaccessd，请使用 --binary 指定路径",
-        )
-    );
+    ensure!(!installing, msg::binary());
     absolute(&sibling)
 }
 
@@ -164,35 +141,16 @@ impl UnitSpec {
     ) -> Result<Self> {
         let file = UnitFile::resolve(args.service, dir)?;
         let system = file.scope == Scope::System;
-        ensure!(
-            system || args.run_as.is_none(),
-            t(
-                "--run-as requires a system service. Use --system",
-                "--run-as 仅适用于系统级服务，请使用 --system",
-            )
-        );
-        let config_path = args.config.unwrap_or_else(|| {
-            if system {
-                config::SYSTEM_CONFIG_PATH.into()
-            } else {
-                config::user_config_path()
-            }
-        });
-        let socket_path = socket.map(Path::to_owned).unwrap_or_else(|| {
-            if system {
-                config::SYSTEM_SOCKET_PATH.into()
-            } else {
-                config::user_socket_path()
-            }
-        });
+        ensure!(system || args.run_as.is_none(), msg::run_as());
+        let config_path = args.config.unwrap_or_else(|| config::config_path(system));
+        let socket_path = socket
+            .map(Path::to_owned)
+            .unwrap_or_else(|| config::socket_path(system));
         let config_path = absolute(&config_path)?;
         let socket_path = absolute(&socket_path)?;
         ensure!(
             config_path.file_name().is_some() && socket_path.file_name().is_some(),
-            t(
-                "Specify file names for --config and --socket",
-                "请为 --config 和 --socket 指定文件名",
-            )
+            msg::filename()
         );
         Ok(Self {
             file,
@@ -317,106 +275,59 @@ struct Installed {
 impl Installed {
     fn human(&self) -> String {
         let file = &self.spec.file;
-        let mut text = tr_fmt!(
-            "Installed systemd service {} ({}) at {}",
-            "已安装 systemd 服务 {}（{}），配置文件位于 {}",
-            file.service_name,
+        let mut text = msg::installed(
+            &file.service_name,
             file.scope.label(),
-            file.unit_path.display()
+            file.unit_path.display(),
         );
         if !self.spec.config_path.exists() {
-            text.push_str(&tr_fmt!(
-                "\nOn first start, --init-if-missing will create the config file {}",
-                "\n首次启动时，--init-if-missing 将创建配置文件 {}",
-                self.spec.config_path.display()
-            ));
+            text.push_str(&msg::on_start(self.spec.config_path.display()));
         }
         if file.scope == Scope::System
             && let Some(user) = &self.spec.run_as
             && !self.spec.config_directory()
             && let Some(dir) = self.spec.config_path.parent()
         {
-            text.push_str(&tr_fmt!(
-                "\nThe service runs as {user}. Make sure it can write {dir}, e.g. sudo install -d -m 0700 -o {user} {dir}",
-                "\n服务将以 {user} 身份运行，请确保它可写入 {dir}，例如 sudo install -d -m 0700 -o {user} {dir}",
-                dir = dir.display()
-            ));
+            text.push_str(&msg::permissions(user, dir.display()));
         }
         text
     }
 }
 
-fn require_root(
-    scope: Scope,
-    unit_dir: &Option<PathBuf>,
-    no_systemctl: bool,
-    installing: bool,
-) -> Result<()> {
-    if scope == Scope::System && !config::is_root() && unit_dir.is_none() && !no_systemctl {
-        bail!(if installing {
-            t(
-                "Installing a system service requires root privileges. Re-run with sudo, or use --user for a user service",
-                "安装系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 安装用户级服务",
-            )
-        } else {
-            t(
-                "Removing a system service requires root privileges. Re-run with sudo, or use --user for a user service",
-                "移除系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 移除用户级服务",
-            )
-        });
-    }
+fn require_root(scope: Scope, default_dir: bool, systemctl: bool, message: &str) -> Result<()> {
+    ensure!(
+        scope == Scope::User || config::is_root() || !default_dir || !systemctl,
+        "{message}"
+    );
     Ok(())
 }
 
 fn install(args: InstallArgs, socket: Option<&Path>) -> Result<Installed> {
     let spec = UnitSpec::resolve(args.unit, socket, args.unit_dir.clone(), true)?;
     let scope = spec.file.scope;
-    require_root(scope, &args.unit_dir, args.no_systemctl, true)?;
+    require_root(
+        scope,
+        args.unit_dir.is_none(),
+        !args.no_systemctl,
+        msg::install_root(),
+    )?;
     if !args.no_systemctl {
-        ensure!(
-            spec.binary.is_file(),
-            tr_fmt!(
-                "Cannot find letmeaccessd at {}. Check --binary",
-                "在 {} 找不到 letmeaccessd，请检查 --binary",
-                spec.binary.display()
-            )
-        );
+        ensure!(spec.binary.is_file(), msg::missing(spec.binary.display()));
         if scope == Scope::System && config::is_root() {
             for dir in spec.writable_dirs() {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-                    .with_context(|| {
-                        tr_fmt!(
-                            "Cannot create service directory {}",
-                            "无法创建服务目录 {}",
-                            dir.display()
-                        )
-                    })?;
+                crate::config::private_dir(dir).with_context(|| msg::directory(dir.display()))?;
             }
         }
     }
 
     let path = &spec.file.unit_path;
     config::write_file_atomic_with_mode(path, render_unit(&spec).as_bytes(), true, 0o644)
-        .with_context(|| {
-            tr_fmt!(
-                "Cannot write systemd unit {}",
-                "无法写入 systemd 服务配置文件 {}",
-                path.display()
-            )
-        })?;
+        .with_context(|| msg::write(path.display()))?;
     let enabled = !args.no_systemctl && !args.no_enable;
     let started = !args.no_systemctl && !args.no_start;
     if !args.no_systemctl {
         let name = spec.file.filename();
-        let systemctl = |args: &[&str]| {
-            scope.systemctl(args).context(t(
-                "The unit file was written. For future installs, use --no-systemctl to only write the unit file",
-                "已写入服务配置文件。下次安装时可使用 --no-systemctl 仅写入服务配置文件",
-            ))
-        };
+        let systemctl = |args: &[&str]| scope.systemctl(args).context(msg::written());
         systemctl(&["daemon-reload"])?;
         match (enabled, started) {
             (true, true) => systemctl(&["enable", "--now", &name])?,
@@ -434,7 +345,12 @@ fn install(args: InstallArgs, socket: Option<&Path>) -> Result<Installed> {
 
 fn uninstall(args: UninstallArgs) -> Result<UnitFile> {
     let file = UnitFile::resolve(args.service, args.unit_dir.clone())?;
-    require_root(file.scope, &args.unit_dir, args.no_systemctl, false)?;
+    require_root(
+        file.scope,
+        args.unit_dir.is_none(),
+        !args.no_systemctl,
+        msg::remove_root(),
+    )?;
     if !args.no_systemctl {
         let _ = file
             .scope
@@ -443,27 +359,18 @@ fn uninstall(args: UninstallArgs) -> Result<UnitFile> {
     if let Err(error) = fs::remove_file(&file.unit_path) {
         let path = file.unit_path.display();
         if error.kind() == ErrorKind::NotFound {
-            bail!(tr_fmt!(
-                "Systemd unit file {path} does not exist",
-                "systemd 服务配置文件 {path} 不存在"
-            ));
+            bail!(msg::not_found(&path));
         }
-        return Err(error).context(tr_fmt!(
-            "Cannot remove systemd unit {path}",
-            "无法移除 systemd 服务配置文件 {path}"
-        ));
+        return Err(error).context(msg::remove(&path));
     }
     if !args.no_systemctl {
         let reload = match file.scope {
             Scope::User => "systemctl --user daemon-reload",
             Scope::System => "systemctl daemon-reload",
         };
-        file.scope.systemctl(&["daemon-reload"]).with_context(|| {
-            tr_fmt!(
-                "The unit file was removed. Run {reload} when systemd is available",
-                "已移除服务配置文件。请在 systemd 可用时运行 {reload}"
-            )
-        })?;
+        file.scope
+            .systemctl(&["daemon-reload"])
+            .with_context(|| msg::reload(reload))?;
     }
     Ok(file)
 }
@@ -483,13 +390,36 @@ pub(super) fn execute(action: Service, socket: Option<&Path>, output: &Output) -
         }
         Service::Install(args) => output.show(&install(args, socket)?, Installed::human),
         Service::Uninstall(args) => output.show(&uninstall(args)?, |file| {
-            tr_fmt!(
-                "Removed systemd service {} ({}) at {}",
-                "已移除 systemd 服务 {}（{}），配置文件位于 {}",
-                file.service_name,
+            msg::removed(
+                &file.service_name,
                 file.scope.label(),
-                file.unit_path.display()
+                file.unit_path.display(),
             )
         }),
     }
+}
+
+messages! {
+    installed(name, scope, path) => "Installed systemd service {name} ({scope}) at {path}", "已安装 systemd 服务 {name}（{scope}），配置文件位于 {path}";
+    removed(name, scope, path) => "Removed systemd service {name} ({scope}) at {path}", "已移除 systemd 服务 {name}（{scope}），配置文件位于 {path}";
+    permissions(user, dir) => "\nThe service runs as {user}. Make sure it can write {dir}, e.g. sudo install -d -m 0700 -o {user} {dir}", "\n服务将以 {user} 身份运行，请确保它可写入 {dir}，例如 sudo install -d -m 0700 -o {user} {dir}";
+
+    home => "Set XDG_CONFIG_HOME or HOME to an absolute path for user services", "请将 XDG_CONFIG_HOME 或 HOME 设为绝对路径以使用用户级服务";
+    systemctl(action, status, detail) => "systemctl {action} failed ({status}). {detail}", "systemctl {action} 执行失败（{status}）。{detail}";
+    path(path) => "Cannot resolve path {path}", "无法解析路径 {path}";
+    invalid_path(path) => "Use a UTF-8 path without control characters for systemd. Invalid path {path}", "systemd 路径必须使用 UTF-8 编码且不能含控制字符。无效路径 {path}";
+    locate => "Cannot locate the current executable. Pass --binary", "无法定位当前可执行文件，请使用 --binary 指定路径";
+    binary => "cannot find letmeaccessd; pass --binary", "找不到 letmeaccessd，请使用 --binary 指定路径";
+    run_as => "--run-as requires a system service. Use --system", "--run-as 仅适用于系统级服务，请使用 --system";
+    filename => "Specify file names for --config and --socket", "请为 --config 和 --socket 指定文件名";
+    on_start(path) => "\nOn first start, --init-if-missing will create the config file {path}", "\n首次启动时，--init-if-missing 将创建配置文件 {path}";
+    install_root => "Installing a system service requires root privileges. Re-run with sudo, or use --user for a user service", "安装系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 安装用户级服务";
+    remove_root => "Removing a system service requires root privileges. Re-run with sudo, or use --user for a user service", "移除系统级服务需要 root 权限。请使用 sudo 重新运行，或改用 --user 移除用户级服务";
+    missing(path) => "Cannot find letmeaccessd at {path}. Check --binary", "在 {path} 找不到 letmeaccessd，请检查 --binary";
+    directory(path) => "Cannot create service directory {path}", "无法创建服务目录 {path}";
+    write(path) => "Cannot write systemd unit {path}", "无法写入 systemd 服务配置文件 {path}";
+    written => "The unit file was written. For future installs, use --no-systemctl to only write the unit file", "已写入服务配置文件。下次安装时可使用 --no-systemctl 仅写入服务配置文件";
+    not_found(path) => "Systemd unit file {path} does not exist", "systemd 服务配置文件 {path} 不存在";
+    remove(path) => "Cannot remove systemd unit {path}", "无法移除 systemd 服务配置文件 {path}";
+    reload(reload) => "The unit file was removed. Run {reload} when systemd is available", "已移除服务配置文件。请在 systemd 可用时运行 {reload}";
 }

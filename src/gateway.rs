@@ -206,17 +206,17 @@ impl server::Handler for SshGateway {
             {
                 tracing::warn!(
                     event = "ssh_upstream_disconnect_failed",
-                    username,
-                    target = slug
+                    username = %username,
+                    target = %slug
                 );
             }
             return Ok(Auth::reject());
         }
         tracing::info!(
             event = "ssh_connected",
-            username,
-            target = slug,
-            remote_username
+            username = %username,
+            target = %slug,
+            remote_username = %remote_username
         );
         self.connection = Some(Connection {
             guest: Arc::new(guest),

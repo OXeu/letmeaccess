@@ -12,6 +12,11 @@ use crate::protocol::TargetView;
 use crate::tr_fmt;
 use crate::validation::{NormalizedKey, normalize_public_key};
 
+use crate::client::{ClientError, GatewayClient};
+use crate::protocol::{ErrorCode, KeyView};
+use crate::validation::validate_github_username;
+use serde::Serialize;
+use std::collections::HashSet;
 pub(super) fn confirm_host_key(
     host: &str,
     port: u16,
@@ -31,14 +36,7 @@ pub(super) fn confirm_host_key(
     if yes {
         return Ok(());
     }
-    ensure!(
-        !json && io::stdin().is_terminal(),
-        "{}",
-        t(
-            "Verify the fingerprint and re-run with --yes, or provide a verified --host-key",
-            "请核实主机公钥指纹后加上 --yes 重新运行，或使用 --host-key 提供已核实的主机公钥"
-        )
-    );
+    ensure!(!json && io::stdin().is_terminal(), "{}", msg::confirm());
     eprint!(
         "{} ",
         t("Trust this host key? [y/N]", "是否信任此主机公钥？[y/N]")
@@ -49,10 +47,7 @@ pub(super) fn confirm_host_key(
     ensure!(
         matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
         "{}",
-        t(
-            "Host key not trusted. Target addition aborted",
-            "未信任此主机公钥，已取消添加目标"
-        )
+        msg::untrusted()
     );
     Ok(())
 }
@@ -116,26 +111,17 @@ pub(super) fn install(target: &TargetView, public_key: &str) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&path)
-        .context(t(
-            "Cannot create temporary known_hosts file",
-            "无法创建临时 known_hosts 文件",
-        ))?;
+        .context(msg::create_hosts())?;
     let known_hosts = KnownHosts(path);
     writeln!(
         file,
         "[{}]:{} {}",
         target.host, target.port, target.host_key
     )
-    .context(t(
-        "Cannot write temporary known_hosts file",
-        "无法写入临时 known_hosts 文件",
-    ))?;
+    .context(msg::write_hosts())?;
     drop(file);
     let slug = &target.slug;
-    let hint = tr_fmt!(
-        "Cannot install the gateway key on {slug}. Check your SSH agent or password and retry with letmeaccess targets install-key {slug}, or add the key from letmeaccess gateway-key to authorized_keys manually",
-        "无法在目标 {slug} 上安装网关公钥。请检查 SSH 代理或密码后运行 letmeaccess targets install-key {slug} 重试，或手动将 letmeaccess gateway-key 输出的公钥添加到 authorized_keys"
-    );
+    let hint = msg::install(slug);
     let status = ssh_command(target, &known_hosts.0, &remote)
         .status()
         .with_context(|| hint.clone())?;
@@ -143,8 +129,103 @@ pub(super) fn install(target: &TargetView, public_key: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn key_lines(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+pub(super) fn fetch_github_keys(gh_user: &str) -> Result<Vec<NormalizedKey>> {
+    validate_github_username(gh_user).map_err(anyhow::Error::msg)?;
+    let base = std::env::var("LETMEACCESS_GITHUB_BASE_URL")
+        .unwrap_or_else(|_| "https://github.com".into());
+    let url = format!("{}/{gh_user}.keys", base.trim_end_matches('/'));
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "1048576",
+            "--",
+        ])
+        .arg(url)
+        .output()
+        .context(msg::curl())?;
+    ensure!(output.status.success(), msg::github(gh_user));
+    let input = std::str::from_utf8(&output.stdout)
+        .context(t("Invalid GitHub key data", "GitHub 公钥数据无效"))?;
+    parse_github_keys(gh_user, input)
+}
+
+fn parse_github_keys(gh_user: &str, input: &str) -> Result<Vec<NormalizedKey>> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for line in key_lines(input) {
+        let key = normalize_public_key(line).map_err(anyhow::Error::msg)?;
+        if seen.insert(key.fingerprint.clone()) {
+            keys.push(key);
+        }
+    }
+    ensure!(!keys.is_empty(), msg::no_keys(gh_user));
+    Ok(keys)
+}
+
+#[derive(Serialize)]
+pub(super) struct Imported {
+    pub added: Vec<KeyView>,
+    pub skipped: usize,
+}
+
+impl Imported {
+    pub fn summary(&self) -> String {
+        tr_fmt!(
+            "Added {} keys, skipped {}",
+            "已添加 {} 个公钥，跳过 {} 个",
+            self.added.len(),
+            self.skipped
+        )
+    }
+}
+
+pub(super) async fn import_keys(
+    client: &GatewayClient,
+    username: &str,
+    label: &str,
+    keys: Vec<NormalizedKey>,
+    id: Option<&str>,
+) -> Result<Imported> {
+    ensure!(id.is_none() || keys.len() == 1, "{}", msg::key_id());
+    let mut added = Vec::new();
+    let mut skipped = 0;
+    for key in keys {
+        match client.add_key(username, label, &key.public_key, id).await {
+            Ok(view) => added.push(view),
+            Err(ClientError::Remote {
+                code: ErrorCode::Conflict,
+                ..
+            }) => skipped += 1,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(Imported { added, skipped })
+}
+
+messages! {
+    confirm => "Verify the fingerprint and re-run with --yes, or provide a verified --host-key", "请核实主机公钥指纹后加上 --yes 重新运行，或使用 --host-key 提供已核实的主机公钥";
+    untrusted => "Host key not trusted. Target addition aborted", "未信任此主机公钥，已取消添加目标";
+    create_hosts => "Cannot create temporary known_hosts file", "无法创建临时 known_hosts 文件";
+    write_hosts => "Cannot write temporary known_hosts file", "无法写入临时 known_hosts 文件";
+    install(slug) => "Cannot install the gateway key on {slug}. Check your SSH agent or password and retry with letmeaccess targets install-key {slug}, or add the key from letmeaccess gateway-key to authorized_keys manually", "无法在目标 {slug} 上安装网关公钥。请检查 SSH 代理或密码后运行 letmeaccess targets install-key {slug} 重试，或手动将 letmeaccess gateway-key 输出的公钥添加到 authorized_keys";
+    curl => "Cannot run curl. Install curl to import GitHub keys", "无法运行 curl，请安装 curl 以导入 GitHub 公钥";
+    github(gh_user) => "GitHub user not found or unreachable ({gh_user}). Check the username and network connection", "找不到 GitHub 用户 {gh_user} 或无法访问 GitHub，请检查用户名和网络连接";
+    no_keys(gh_user) => "GitHub user {gh_user} has no public SSH keys", "GitHub 用户 {gh_user} 未添加 SSH 公钥";
+    key_id => "Use --id only when importing one key", "仅导入单个公钥时可指定 --id";
+}
+
 #[cfg(test)]
-mod tests {
+mod install_tests {
     use super::*;
 
     const KEY: &str =
@@ -185,5 +266,22 @@ mod tests {
         assert!(args.contains(&"HostKeyAlias=[192.168.1.50]:22"));
         assert!(args.contains(&"UserKnownHostsFile=/tmp/pin"));
         assert!(args.ends_with(&["ubuntu@192.168.1.50", command.as_str()]));
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn github_keys_ignore_comments_deduplicate_and_reject_bad_input() {
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+        let keys =
+            parse_github_keys("bob", &format!("\n  # comment\n{key} one\r\n{key} two\n")).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].public_key, key);
+        assert!(parse_github_keys("bob", "# no keys\n").is_err());
+        assert!(parse_github_keys("bob", &format!("{key}\ninvalid")).is_err());
     }
 }

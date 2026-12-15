@@ -3,8 +3,6 @@ use bytes::Bytes;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client, server};
 use tokio_util::sync::CancellationToken;
 
-use crate::i18n::t;
-
 pub async fn relay(
     incoming: Channel<server::Msg>,
     guest: Channel<client::Msg>,
@@ -65,10 +63,7 @@ async fn send_requests(
             ChannelMsg::WindowAdjusted { .. } | ChannelMsg::Open { .. } => {}
             // russh 已通过服务端的 x11_request 和 agent_request 返回拒绝响应。
             ChannelMsg::RequestX11 { .. } | ChannelMsg::AgentForward { .. } => {}
-            _ if direct => bail!(t(
-                "Port forwarding channels do not accept SSH session requests",
-                "端口转发通道不接受 SSH 会话请求"
-            )),
+            _ if direct => bail!(msg::direct_request()),
             ChannelMsg::RequestPty {
                 want_reply,
                 term,
@@ -122,10 +117,7 @@ async fn send_requests(
                 ..
             } => guest.set_env(false, variable_name, variable_value).await?,
             ChannelMsg::Signal { signal } => guest.signal(signal).await?,
-            _ => bail!(t(
-                "The client sent an unsupported SSH message",
-                "客户端发送了不支持的 SSH 消息"
-            )),
+            _ => bail!(msg::unsupported_client()),
         }
     }
     // EOF 只关闭向目标写入的方向，提前发送 CLOSE 会丢弃尚未收到的响应。
@@ -152,12 +144,7 @@ async fn send_responses(
             ChannelMsg::ExitStatus { exit_status } => client
                 .exit_status_request(id, exit_status)
                 .await
-                .map_err(|_| {
-                    anyhow!(t(
-                        "Cannot send the exit status to the SSH client",
-                        "无法向 SSH 客户端发送退出状态"
-                    ))
-                })?,
+                .map_err(|_| anyhow!(msg::exit_status()))?,
             ChannelMsg::ExitSignal {
                 signal_name,
                 core_dumped,
@@ -166,39 +153,33 @@ async fn send_responses(
             } => client
                 .exit_signal_request(id, signal_name, core_dumped, error_message, lang_tag)
                 .await
-                .map_err(|_| {
-                    anyhow!(t(
-                        "Cannot send the exit signal to the SSH client",
-                        "无法向 SSH 客户端发送退出信号"
-                    ))
-                })?,
-            ChannelMsg::Success => client.channel_success(id).await.map_err(|_| {
-                anyhow!(t(
-                    "Cannot send a success response to the SSH client",
-                    "无法向 SSH 客户端发送成功响应"
-                ))
-            })?,
-            ChannelMsg::Failure => client.channel_failure(id).await.map_err(|_| {
-                anyhow!(t(
-                    "Cannot send a failure response to the SSH client",
-                    "无法向 SSH 客户端发送失败响应"
-                ))
-            })?,
+                .map_err(|_| anyhow!(msg::exit_signal()))?,
+            ChannelMsg::Success => client
+                .channel_success(id)
+                .await
+                .map_err(|_| anyhow!(msg::send_success()))?,
+            ChannelMsg::Failure => client
+                .channel_failure(id)
+                .await
+                .map_err(|_| anyhow!(msg::send_failure()))?,
             ChannelMsg::XonXoff { client_can_do } => client
                 .xon_xoff_request(id, client_can_do)
                 .await
-                .map_err(|_| {
-                    anyhow!(t(
-                        "Cannot send a flow control request to the SSH client",
-                        "无法向 SSH 客户端发送流量控制请求"
-                    ))
-                })?,
+                .map_err(|_| anyhow!(msg::flow_control()))?,
             ChannelMsg::WindowAdjusted { .. } | ChannelMsg::Open { .. } => {}
-            _ => bail!(t(
-                "The target host sent an unsupported SSH message",
-                "目标主机发送了不支持的 SSH 消息"
-            )),
+            _ => bail!(msg::unsupported_server()),
         }
     }
     Ok(())
+}
+
+messages! {
+    direct_request => "Port forwarding channels do not accept SSH session requests", "端口转发通道不接受 SSH 会话请求";
+    unsupported_client => "The client sent an unsupported SSH message", "客户端发送了不支持的 SSH 消息";
+    exit_status => "Cannot send the exit status to the SSH client", "无法向 SSH 客户端发送退出状态";
+    exit_signal => "Cannot send the exit signal to the SSH client", "无法向 SSH 客户端发送退出信号";
+    send_success => "Cannot send a success response to the SSH client", "无法向 SSH 客户端发送成功响应";
+    send_failure => "Cannot send a failure response to the SSH client", "无法向 SSH 客户端发送失败响应";
+    flow_control => "Cannot send a flow control request to the SSH client", "无法向 SSH 客户端发送流量控制请求";
+    unsupported_server => "The target host sent an unsupported SSH message", "目标主机发送了不支持的 SSH 消息";
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::t;
 use crate::i18n::{Locale, with_locale};
 
 #[test]
