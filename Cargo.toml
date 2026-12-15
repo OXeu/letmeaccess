@@ -1,6 +1,6 @@
 [package]
 name = "letmeaccess"
-version = "0.3.0"
+version = "0.3.1"
 description = "Lightweight YAML-configured SSH bastion gateway with a local Unix-socket control CLI"
 edition = "2024"
 license = "MIT"
