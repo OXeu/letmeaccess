@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use russh::{
-    Channel, ChannelOpenFailure, Disconnect, client,
+    Channel, ChannelId, ChannelOpenFailure, Disconnect, client,
     keys::{PrivateKey, PublicKey},
     server::{self, Auth, ChannelOpenHandle, Msg, Server, Session},
 };
@@ -269,5 +269,17 @@ impl server::Handler for SshGateway {
             )),
         );
         Ok(())
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _: bool,
+        _: &str,
+        _: &str,
+        _: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
     }
 }

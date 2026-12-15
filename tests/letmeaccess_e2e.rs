@@ -76,6 +76,30 @@ impl server::Handler for Upstream {
         session.close(channel)
     }
 
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        _: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
@@ -437,5 +461,41 @@ async fn fetch_share_and_expire_disconnects_real_ssh_and_denies_reconnect() {
         .unwrap();
     assert!(now.as_secs() >= expires_at as u64);
     gateway.assert_denied("bob:lab", "bob").await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn exec_and_pty_succeed_when_client_sends_rejected_env_vars() {
+    let gateway = Gateway::start().await;
+    gateway.test.grant("demo").await;
+
+    let mut command = gateway.ssh("alice:demo", "alice");
+    command.env("LANG", "en_US.UTF-8").env("LC_ALL", "C").args([
+        "-o",
+        "SendEnv=LANG",
+        "-o",
+        "SendEnv=LC_ALL",
+        "whoami",
+    ]);
+    let output = run(&mut command).await;
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"remote\n");
+
+    let mut pty_command = gateway.ssh("alice:demo", "alice");
+    pty_command
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "C")
+        .args([
+            "-tt",
+            "-o",
+            "SendEnv=LANG",
+            "-o",
+            "SendEnv=LC_ALL",
+            "whoami",
+        ]);
+    let pty_output = run(&mut pty_command).await;
+    check_code(&pty_output, 0);
+    assert_eq!(pty_output.stdout, b"remote\n");
+
     gateway.stop().await;
 }

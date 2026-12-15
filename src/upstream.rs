@@ -283,6 +283,18 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.channel_open_session(channel, reply, session).await
         }
+
+        async fn x11_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _: bool,
+            _: &str,
+            _: &str,
+            _: u32,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_failure(channel)
+        }
     }
 
     struct Connection {

@@ -24,7 +24,7 @@ pub async fn relay(
             tokio::pin!(responses);
             tokio::select! {
                 result = &mut responses => result,
-                result = send_requests(requests, &guest, &incoming, &client, banner) => {
+                result = send_requests(requests, &guest, &incoming, banner) => {
                     result?;
                     responses.await
                 }
@@ -49,7 +49,6 @@ async fn send_requests(
     mut requests: ChannelReadHalf,
     guest: &ChannelWriteHalf<client::Msg>,
     incoming: &ChannelWriteHalf<server::Msg>,
-    client: &server::Handle,
     mut banner: Option<Bytes>,
 ) -> Result<()> {
     let direct = banner.is_none();
@@ -64,16 +63,8 @@ async fn send_requests(
             }
             ChannelMsg::Close => break,
             ChannelMsg::WindowAdjusted { .. } | ChannelMsg::Open { .. } => {}
-            ChannelMsg::RequestX11 { .. } => {
-                client.channel_failure(incoming.id()).await.map_err(|_| {
-                    anyhow!(t(
-                        "Cannot send the X11 rejection to the SSH client",
-                        "无法向 SSH 客户端发送 X11 拒绝响应"
-                    ))
-                })?
-            }
-            // russh 已通过服务端的 agent_request 返回拒绝响应。
-            ChannelMsg::AgentForward { .. } => {}
+            // russh 已通过服务端的 x11_request 和 agent_request 返回拒绝响应。
+            ChannelMsg::RequestX11 { .. } | ChannelMsg::AgentForward { .. } => {}
             _ if direct => bail!(t(
                 "Port forwarding channels do not accept SSH session requests",
                 "端口转发通道不接受 SSH 会话请求"
@@ -122,15 +113,14 @@ async fn send_requests(
                     .window_change(col_width, row_height, pix_width, pix_height)
                     .await?
             }
+            // russh 0.63 在解析 env 请求时硬编码 want_reply = true；
+            // 若原样转发给上游 sshd，上游拒绝未放行的环境变量时会返回 CHANNEL_FAILURE，
+            // 导致下游 OpenSSH 客户端误判后续 exec/shell 请求失败。
             ChannelMsg::SetEnv {
-                want_reply,
                 variable_name,
                 variable_value,
-            } => {
-                guest
-                    .set_env(want_reply, variable_name, variable_value)
-                    .await?
-            }
+                ..
+            } => guest.set_env(false, variable_name, variable_value).await?,
             ChannelMsg::Signal { signal } => guest.signal(signal).await?,
             _ => bail!(t(
                 "The client sent an unsupported SSH message",
