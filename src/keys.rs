@@ -114,3 +114,33 @@ impl GatewayKeys {
         self.client_key.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn load_key_rejects_invalid_paths_and_corrupt_private_keys() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".cache/agent-work/letmeaccess-tests")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(load_key(Path::new("/")).is_err());
+
+        let file_as_parent = dir.join("not-a-dir");
+        fs::write(&file_as_parent, b"file").unwrap();
+        assert!(load_key(&file_as_parent.join("id_ed25519")).is_err());
+
+        let corrupt = dir.join("corrupt_key");
+        fs::write(&corrupt, b"not-a-private-key\n").unwrap();
+        assert!(load_key(&corrupt).is_err());
+
+        let existing_dir = dir.join("subdir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        assert!(load_key(&existing_dir).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

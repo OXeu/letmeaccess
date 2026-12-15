@@ -60,6 +60,33 @@ impl server::Handler for Upstream {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        _: Channel<server::Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if host_to_connect == "127.0.0.1" && port_to_connect == 9999 {
+            reply.accept().await;
+        } else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.eof(channel)?;
+        session.close(channel)
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -496,6 +523,50 @@ async fn exec_and_pty_succeed_when_client_sends_rejected_env_vars() {
     let pty_output = run(&mut pty_command).await;
     check_code(&pty_output, 0);
     assert_eq!(pty_output.stdout, b"remote\n");
+
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn direct_tcpip_forwarding_and_x11_rejection() {
+    let gateway = Gateway::start().await;
+    gateway.test.grant("demo").await;
+
+    let mut forward = gateway.ssh("alice:demo", "alice");
+    forward
+        .args(["-W", "127.0.0.1:9999"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = forward.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"ping\n").await.unwrap();
+    drop(stdin);
+    let output = timeout(DEADLINE, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    check_code(&output, 0);
+    assert_eq!(output.stdout, b"ping\n");
+
+    let rejected = run(gateway
+        .ssh("alice:demo", "alice")
+        .args(["-W", "127.0.0.1:1"]))
+    .await;
+    assert!(!rejected.status.success());
+
+    let mut x11 = gateway.ssh("alice:demo", "alice");
+    x11.env("DISPLAY", ":0").args([
+        "-X",
+        "-o",
+        "ForwardX11=yes",
+        "-o",
+        "ForwardX11Trusted=no",
+        "whoami",
+    ]);
+    let x11_output = run(&mut x11).await;
+    check_code(&x11_output, 0);
+    assert_eq!(x11_output.stdout, b"remote\n");
 
     gateway.stop().await;
 }

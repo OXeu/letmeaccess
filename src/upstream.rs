@@ -584,4 +584,107 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         }).await?
     }
+
+    #[tokio::test]
+    async fn channel_relay_forwards_signals_responses_and_rejects_direct_session_requests()
+    -> Result<()> {
+        let keys = keys().await?;
+        let expected = keys.server_config().keys[0].public_key().clone();
+        let mut left = connect(&keys, expected.clone(), "dev").await?;
+        let mut right = connect(&keys, expected, "dev").await?;
+        timeout(Duration::from_secs(5), async {
+            let (mut source, incoming) = left.open(false).await?;
+            let (guest, mut target) = right.open(false).await?;
+            let task = tokio::spawn(relay(
+                incoming,
+                guest,
+                left.server.handle(),
+                Some(Bytes::from_static(b"Connected\r\n")),
+                CancellationToken::new(),
+            ));
+
+            source.extended_data_bytes(1, "client-ext").await?;
+            assert!(matches!(
+                target.wait().await,
+                Some(ChannelMsg::ExtendedData { ext: 1, data }) if data == "client-ext"
+            ));
+
+            source.exec(true, "ok").await?;
+            assert!(matches!(
+                target.wait().await,
+                Some(ChannelMsg::Exec { command, .. }) if command == b"ok"
+            ));
+            right
+                .server
+                .handle()
+                .channel_success(target.id())
+                .await
+                .unwrap();
+            assert!(matches!(source.wait().await, Some(ChannelMsg::Success)));
+
+            source.exec(true, "fail").await?;
+            assert!(matches!(
+                target.wait().await,
+                Some(ChannelMsg::Exec { command, .. }) if command == b"fail"
+            ));
+            right
+                .server
+                .handle()
+                .channel_failure(target.id())
+                .await
+                .unwrap();
+            assert!(matches!(source.wait().await, Some(ChannelMsg::Failure)));
+
+            right
+                .server
+                .handle()
+                .xon_xoff_request(target.id(), true)
+                .await
+                .unwrap();
+            assert!(matches!(
+                source.wait().await,
+                Some(ChannelMsg::XonXoff {
+                    client_can_do: true
+                })
+            ));
+
+            right
+                .server
+                .handle()
+                .exit_signal_request(
+                    target.id(),
+                    russh::Sig::TERM,
+                    true,
+                    "killed".into(),
+                    "en".into(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                source.wait().await,
+                Some(ChannelMsg::ExitSignal {
+                    signal_name: russh::Sig::TERM,
+                    core_dumped: true,
+                    ..
+                })
+            ));
+
+            target.close().await?;
+            task.await?;
+
+            let (direct_source, direct_incoming) = left.open(true).await?;
+            let (direct_guest, _direct_target) = right.open(true).await?;
+            let direct_task = tokio::spawn(relay(
+                direct_incoming,
+                direct_guest,
+                left.server.handle(),
+                None,
+                CancellationToken::new(),
+            ));
+            direct_source.request_shell(true).await?;
+            direct_task.await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
 }

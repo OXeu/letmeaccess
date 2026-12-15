@@ -687,3 +687,179 @@ fn listen_and_utc_formatting_handle_loopback_and_leap_days() {
     assert_eq!(format::utc(951782400), "2000-02-29 00:00 UTC");
     assert_eq!(format::utc(1797256800), "2026-12-14 14:00 UTC");
 }
+
+#[test]
+fn argument_errors_and_parse_result_cover_all_clap_error_kinds() {
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            for args in [
+                &["service", "unit", "--user", "--system"][..],
+                &["keys", "add", "alice"],
+                &["unknown-cmd"],
+                &["status", "--nope"],
+                &["service", "install", "--listen", "localhost:0"],
+                &["--lang", "fr", "status"],
+            ] {
+                let err = parse(args).err().unwrap();
+                let msg = super::argument_error(&err);
+                assert!(msg.contains("--help"), "{args:?}: {msg}");
+            }
+            assert_eq!(
+                super::parse_result(parse(&["unknown-cmd"]).err().unwrap()),
+                std::process::ExitCode::from(2)
+            );
+            assert_eq!(
+                super::parse_result(parse(&["keys"]).err().unwrap()),
+                std::process::ExitCode::from(2)
+            );
+        });
+    }
+}
+
+#[test]
+fn format_renders_status_keys_targets_tests_verify_sessions_and_kicked() {
+    use crate::protocol::{
+        KeyView, SessionView, StatusView, TargetTestResult, TargetView, VerifyResult,
+    };
+
+    let status = StatusView {
+        version: "0.3.1".into(),
+        pid: 42,
+        listen: "127.0.0.1:2222".into(),
+        config_path: "/etc/letmeaccess/letmeaccess.yaml".into(),
+        socket_path: "/run/letmeaccess/letmeaccess.sock".into(),
+        socket_mode: "0600".into(),
+        gateway_key_fingerprint: "SHA256:abc".into(),
+        user_count: 1,
+        key_count: 2,
+        target_count: 3,
+        active_sessions: 4,
+        loaded_at: 1,
+    };
+    let key = KeyView {
+        id: "k1".into(),
+        username: "alice".into(),
+        label: "laptop".into(),
+        algorithm: "ssh-ed25519".into(),
+        fingerprint: "SHA256:key".into(),
+        public_key: "ssh-ed25519 AAAA".into(),
+        created_at: Some(1),
+    };
+    let ipv4_target = TargetView {
+        slug: "lab".into(),
+        host: "127.0.0.1".into(),
+        port: 22,
+        username: "ops".into(),
+        host_key_fingerprint: "SHA256:host".into(),
+        host_key: "ssh-ed25519 AAAA".into(),
+    };
+    let ipv6_target = TargetView {
+        slug: "v6".into(),
+        host: "::1".into(),
+        port: 2222,
+        username: "ops".into(),
+        host_key_fingerprint: "SHA256:v6".into(),
+        host_key: "ssh-ed25519 AAAA".into(),
+    };
+    let test_ok = TargetTestResult {
+        slug: "lab".into(),
+        reachable: true,
+        host_key_fingerprint: Some("SHA256:host".into()),
+        duration_ms: 12,
+        message: "ok".into(),
+    };
+    let test_fail = TargetTestResult {
+        slug: "lab".into(),
+        reachable: false,
+        host_key_fingerprint: None,
+        duration_ms: 5,
+        message: "timeout".into(),
+    };
+    let verified = VerifyResult {
+        authorized: true,
+        username: "alice".into(),
+        target: Some("lab".into()),
+        remote_username: Some("ops".into()),
+        expires_at: Some(1797256800),
+        key_id: Some("k1".into()),
+        label: Some("laptop".into()),
+        fingerprint: Some("SHA256:key".into()),
+        reason: None,
+    };
+    let denied = VerifyResult {
+        authorized: false,
+        username: "bob".into(),
+        target: None,
+        remote_username: None,
+        expires_at: None,
+        key_id: None,
+        label: None,
+        fingerprint: None,
+        reason: Some("no key".into()),
+    };
+    let session_with_peer = SessionView {
+        id: "s1".into(),
+        username: "alice".into(),
+        target: "lab".into(),
+        remote_username: Some("ops".into()),
+        expires_at: Some(1797256800),
+        key_id: "k1".into(),
+        peer_addr: Some("10.0.0.1:5000".into()),
+        connected_at: 1,
+    };
+    let session_no_peer = SessionView {
+        peer_addr: None,
+        ..session_with_peer.clone()
+    };
+
+    for locale in [Locale::En, Locale::Zh] {
+        with_locale(locale, || {
+            assert!(format::status(&status).contains("SHA256:abc"));
+            assert!(format::key(&key).contains("k1  laptop"));
+            assert!(format::target(&ipv4_target).contains("ops@127.0.0.1:22"));
+            assert!(format::target(&ipv6_target).contains("ops@[::1]:2222"));
+            assert!(format::test(&test_ok).contains("SHA256:host"));
+            assert!(!format::test(&test_fail).contains('\n'));
+            assert!(format::verify(&verified).contains("alice:lab"));
+            assert!(format::verify(&denied).contains("no key"));
+            assert!(format::session(&session_with_peer).contains("10.0.0.1:5000"));
+            assert!(!format::session(&session_no_peer).contains("10.0.0.1:5000"));
+            assert!(!format::kicked(&[]).is_empty());
+            let kicked_two = format::kicked(&["s1".into(), "s2".into()]);
+            assert!(kicked_two.contains("s1\ns2"));
+        });
+    }
+}
+
+#[test]
+fn service_resolve_rejects_invalid_run_as_paths_and_control_chars() {
+    if !crate::config::is_root() {
+        let cli = parse(&["service", "unit", "--run-as", "gateway"]).unwrap();
+        let Action::Service(Service::Unit(unit)) = cli.command else {
+            panic!("expected service unit");
+        };
+        assert!(service::UnitSpec::resolve(unit, None, Some("/units".into()), false).is_err());
+    }
+
+    for args in [
+        &["service", "unit", "--user", "--config", "/"][..],
+        &["service", "unit", "--user", "--socket", "/"],
+        &[
+            "service",
+            "unit",
+            "--user",
+            "--config",
+            "/tmp/bad\nname.yaml",
+        ],
+    ] {
+        let cli = parse(args).unwrap();
+        let Action::Service(Service::Unit(unit)) = cli.command else {
+            panic!("expected service unit");
+        };
+        let socket = cli.socket_explicit.then_some(cli.socket.as_path());
+        assert!(
+            service::UnitSpec::resolve(unit, socket, Some("/units".into()), false).is_err(),
+            "{args:?}"
+        );
+    }
+}

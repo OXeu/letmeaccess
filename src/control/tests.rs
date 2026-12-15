@@ -123,3 +123,93 @@ async fn socket_parent_is_created_privately() {
     assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o700);
     fs::remove_dir_all(dir).unwrap();
 }
+
+struct FailingWriter;
+
+impl AsyncWrite for FailingWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken")))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn socket_lifecycle_and_response_edge_cases() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".cache/agent-work/letmeaccess-tests")
+        .join(Uuid::new_v4().to_string());
+    let sock_dir = PathBuf::from(format!(
+        "/tmp/lma-ctrl-{:016x}",
+        Uuid::new_v4().as_u64_pair().0
+    ));
+    fs::create_dir_all(&sock_dir).unwrap();
+    let sock = sock_dir.join("c.sock");
+    let config_path = dir.join("gateway.yaml");
+    save_config_atomic(&config_path, &default_config("127.0.0.1:2222", &sock)).unwrap();
+    let config = load_config(&config_path).unwrap();
+    let keys = GatewayKeys::load_or_create(&config.host_key, &config.client_key)
+        .await
+        .unwrap();
+    let state = GatewayState::new(config_path, config, Arc::new(keys));
+
+    let server = ControlServer::bind(sock.clone(), 0o600, state.clone())
+        .await
+        .unwrap();
+    assert_eq!(server.socket_path(), sock.as_path());
+    let identity = fs::symlink_metadata(&sock).unwrap();
+    drop(server);
+
+    fs::remove_file(&sock).unwrap();
+    unlink_socket(&sock, &identity).unwrap();
+
+    fs::write(&sock, b"regular file").unwrap();
+    assert!(unlink_socket(&sock, &identity).is_err());
+    assert!(prepare_socket(&sock).await.is_err());
+
+    let mut empty_out = Vec::new();
+    handle(b"".as_slice(), &mut empty_out, &state).await;
+    assert!(empty_out.is_empty());
+
+    handle(b"{\"op\":\"status\"}\n".as_slice(), FailingWriter, &state).await;
+
+    let mut oversized_status = state.status();
+    oversized_status.listen = "x".repeat(crate::protocol::MAX_FRAME_BYTES + 1);
+    let mut out = Vec::new();
+    let status = respond(
+        &mut out,
+        &Response::Ok {
+            data: ResponseData::Status(oversized_status),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, "response_too_large");
+    let mut reader = out.as_slice();
+    assert!(matches!(
+        read_frame::<Response>(&mut reader).await.unwrap(),
+        Some(Response::Err {
+            code: ErrorCode::Internal,
+            ..
+        })
+    ));
+
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(sock_dir).unwrap();
+}

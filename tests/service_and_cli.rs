@@ -688,3 +688,528 @@ async fn github_and_key_file_imports_are_idempotent_and_share_uses_existing_keys
     )));
     test.stop(daemon).await;
 }
+
+#[tokio::test]
+async fn human_cli_outputs_stdin_key_input_and_error_paths() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let test = Fixture::new();
+    test.init().await;
+    let daemon = test.start().await;
+
+    for args in [
+        &["status"][..],
+        &["reload"],
+        &["users"],
+        &["keys", "list"],
+        &["access", "list"],
+        &["targets", "list"],
+        &["sessions", "list"],
+        &["sessions", "kick", "--user", "alice"],
+    ] {
+        let out = run(&mut test.cli(args)).await;
+        check_code(&out, 0);
+        assert!(!out.stdout.is_empty(), "{args:?}");
+    }
+
+    let first_key = test.keygen("alice").await;
+    let second_key = test.keygen("alice2").await;
+
+    let mut stdin_cmd = test.cli(&[
+        "keys",
+        "add",
+        "alice",
+        "--label",
+        "stdin",
+        "--id",
+        "k1",
+        "--key-file",
+        "-",
+    ]);
+    stdin_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = stdin_cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(first_key.as_bytes())
+        .await
+        .unwrap();
+    let stdin_out = tokio::time::timeout(support::DEADLINE, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    check_code(&stdin_out, 0);
+
+    let add_second = run(&mut test.cli(&[
+        "keys",
+        "add",
+        "alice",
+        "--label",
+        "cli",
+        "--key",
+        &second_key,
+    ]))
+    .await;
+    check_code(&add_second, 0);
+
+    let host = test.keygen("host").await;
+    let add_target = run(&mut test.cli(&[
+        "targets",
+        "add",
+        "demo",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "9",
+        "--user",
+        "ops",
+        "--host-key",
+        &host,
+    ]))
+    .await;
+    check_code(&add_target, 0);
+
+    let grant = run(&mut test.cli(&["access", "grant", "alice", "demo"])).await;
+    check_code(&grant, 0);
+
+    for args in [
+        &["users"][..],
+        &["keys", "list"],
+        &["access", "list"],
+        &["targets", "list"],
+        &["verify", "alice", "--key", &first_key, "--target", "demo"],
+    ] {
+        let out = run(&mut test.cli(args)).await;
+        check_code(&out, 0);
+        assert!(!out.stdout.is_empty(), "{args:?}");
+    }
+
+    let test_unreachable = run(&mut test.cli(&["targets", "test", "demo"])).await;
+    check_code(&test_unreachable, 2);
+
+    let revoke = run(&mut test.cli(&["access", "revoke", "alice", "demo"])).await;
+    check_code(&revoke, 0);
+    let rm_target = run(&mut test.cli(&["targets", "remove", "demo"])).await;
+    check_code(&rm_target, 0);
+    let rm_key = run(&mut test.cli(&["keys", "remove", "alice", "k1"])).await;
+    check_code(&rm_key, 0);
+
+    fs::write(test.dir.join("empty.pub"), "# only comment\n").unwrap();
+    let oversized = "a".repeat(letmeaccess::protocol::MAX_FRAME_BYTES + 1);
+    fs::write(test.dir.join("huge.pub"), oversized).unwrap();
+
+    for (args, expected_code) in [
+        (&["unknown-subcmd"][..], 2),
+        (&["status", "--unknown-flag"], 2),
+        (
+            &[
+                "keys",
+                "add",
+                "alice",
+                "--label",
+                "x",
+                "--key-file",
+                "missing.pub",
+            ],
+            2,
+        ),
+        (
+            &["keys", "add", "alice", "--label", "x", "--key", "not-a-key"],
+            2,
+        ),
+        (
+            &[
+                "keys",
+                "add",
+                "alice",
+                "--label",
+                "x",
+                "--key-file",
+                "empty.pub",
+            ],
+            2,
+        ),
+        (
+            &[
+                "keys",
+                "add",
+                "alice",
+                "--label",
+                "x",
+                "--key-file",
+                "huge.pub",
+            ],
+            2,
+        ),
+        (
+            &[
+                "targets",
+                "add",
+                "bad",
+                "--host",
+                "127.0.0.1",
+                "--host-key",
+                "not-a-host-key",
+            ],
+            2,
+        ),
+    ] {
+        let out = run(&mut test.cli(args)).await;
+        check_code(&out, expected_code);
+    }
+
+    test.stop(daemon).await;
+}
+
+#[tokio::test]
+async fn install_gateway_key_invokes_pinned_ssh_and_handles_failures() {
+    let test = Fixture::new();
+    test.init().await;
+    let daemon = test.start().await;
+
+    let host = test.keygen("host").await;
+    test.add_target("demo", 2222, &host).await;
+
+    let fake_bin = test.dir.join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let ssh_log = test.dir.join("ssh.log");
+    let fake_ssh = fake_bin.join("ssh");
+    fs::write(
+        &fake_ssh,
+        r#"#!/bin/sh
+printf 'ARGS:%s\n' "$*" >> "$FAKE_SSH_LOG"
+for arg in "$@"; do
+  case "$arg" in
+    UserKnownHostsFile=*)
+      kh="${arg#UserKnownHostsFile=}"
+      printf 'KH:%s\n' "$(cat "$kh")" >> "$FAKE_SSH_LOG"
+      ;;
+  esac
+done
+if [ "$FAKE_SSH_FAIL" = "1" ]; then
+  exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let gw_key: GatewayKeyView = test.json(&["gateway-key"]).await;
+    let ok_human = run(test
+        .cli(&["targets", "install-key", "demo"])
+        .env("PATH", &path_env)
+        .env("FAKE_SSH_LOG", &ssh_log))
+    .await;
+    check_code(&ok_human, 0);
+
+    let ok_json = run(test
+        .cli(&["targets", "install-key", "demo", "--json"])
+        .env("PATH", &path_env)
+        .env("FAKE_SSH_LOG", &ssh_log))
+    .await;
+    check_code(&ok_json, 0);
+
+    let log = fs::read_to_string(&ssh_log).unwrap();
+    assert!(log.contains("HostKeyAlias=[127.0.0.1]:2222"), "{log}");
+    assert!(log.contains(&host), "{log}");
+    assert!(log.contains(&gw_key.public_key), "{log}");
+
+    let add_with_install = run(test
+        .cli(&[
+            "targets",
+            "add",
+            "lab2",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "2222",
+            "--host-key",
+            &host,
+            "--install-gateway-key",
+        ])
+        .env("PATH", &path_env)
+        .env("FAKE_SSH_LOG", &ssh_log))
+    .await;
+    check_code(&add_with_install, 0);
+
+    let add_with_install_json = run(test
+        .cli(&[
+            "targets",
+            "add",
+            "lab3",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "2222",
+            "--host-key",
+            &host,
+            "--install-gateway-key",
+            "--json",
+        ])
+        .env("PATH", &path_env)
+        .env("FAKE_SSH_LOG", &ssh_log))
+    .await;
+    check_code(&add_with_install_json, 0);
+
+    let fail_ssh = run(test
+        .cli(&["targets", "install-key", "demo"])
+        .env("PATH", &path_env)
+        .env("FAKE_SSH_LOG", &ssh_log)
+        .env("FAKE_SSH_FAIL", "1"))
+    .await;
+    check_code(&fail_ssh, 2);
+    let stderr = String::from_utf8_lossy(&fail_ssh.stderr);
+    assert!(
+        stderr.contains("install-key") || stderr.contains("gateway-key"),
+        "{stderr}"
+    );
+
+    let missing_target = run(&mut test.cli(&["targets", "install-key", "missing"])).await;
+    check_code(&missing_target, 2);
+
+    test.stop(daemon).await;
+}
+
+#[tokio::test]
+async fn service_system_install_binary_discovery_and_uninstall_reload_failure() {
+    let test = Fixture::new();
+    let unit_dir = test.dir.join("units");
+    fs::create_dir_all(&unit_dir).unwrap();
+    let unit_dir_str = unit_dir.to_str().unwrap();
+    let custom_cfg = test.dir.join("custom/gateway.yaml");
+    let custom_cfg_str = custom_cfg.to_str().unwrap();
+
+    let first_sys = run(&mut test.cli(&[
+        "service",
+        "install",
+        "--system",
+        "--unit-dir",
+        unit_dir_str,
+        "--no-systemctl",
+        "--run-as",
+        "gateway",
+        "--config",
+        custom_cfg_str,
+        "--binary",
+        "/bin/sh",
+    ]))
+    .await;
+    check_code(&first_sys, 0);
+    let first_stdout = String::from_utf8_lossy(&first_sys.stdout);
+    assert!(first_stdout.contains("--init-if-missing"), "{first_stdout}");
+    assert!(first_stdout.contains("gateway"), "{first_stdout}");
+
+    fs::create_dir_all(custom_cfg.parent().unwrap()).unwrap();
+    fs::write(&custom_cfg, "listen: 127.0.0.1:2222\n").unwrap();
+    let second_sys = run(&mut test.cli(&[
+        "service",
+        "install",
+        "--system",
+        "--unit-dir",
+        unit_dir_str,
+        "--no-systemctl",
+        "--run-as",
+        "gateway",
+        "--config",
+        custom_cfg_str,
+        "--binary",
+        "/bin/sh",
+    ]))
+    .await;
+    check_code(&second_sys, 0);
+    let second_stdout = String::from_utf8_lossy(&second_sys.stdout);
+    assert!(
+        !second_stdout.contains("--init-if-missing"),
+        "{second_stdout}"
+    );
+
+    let stub_bin = test.dir.join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let systemctl = stub_bin.join("systemctl");
+    fs::write(
+        &systemctl,
+        r#"#!/bin/sh
+if [ "$2" = "daemon-reload" ] && [ "$FAIL_RELOAD" = "1" ]; then
+  echo "reload failed" >&2
+  exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let missing_binary = run(test
+        .cli(&[
+            "service",
+            "install",
+            "--user",
+            "--unit-dir",
+            unit_dir_str,
+            "--binary",
+            "/nonexistent/letmeaccessd",
+        ])
+        .env("PATH", &stub_bin))
+    .await;
+    check_code(&missing_binary, 2);
+
+    let reload_fail = run(test
+        .cli(&["service", "uninstall", "--user", "--unit-dir", unit_dir_str])
+        .env("PATH", &stub_bin)
+        .env("FAIL_RELOAD", "1"))
+    .await;
+    check_code(&reload_fail, 2);
+    assert!(!unit_dir.join("letmeaccess.service").exists());
+    let stderr = String::from_utf8_lossy(&reload_fail.stderr);
+    assert!(
+        stderr.contains("systemctl --user daemon-reload"),
+        "{stderr}"
+    );
+
+    let isolated = test.dir.join("isolated");
+    fs::create_dir_all(&isolated).unwrap();
+    let copied_cli = isolated.join("letmeaccess");
+    fs::copy(env!("CARGO_BIN_EXE_letmeaccess"), &copied_cli).unwrap();
+    fs::set_permissions(&copied_cli, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut no_daemon = test.command(copied_cli.to_str().unwrap());
+    no_daemon
+        .args([
+            "service",
+            "install",
+            "--user",
+            "--no-systemctl",
+            "--unit-dir",
+            unit_dir_str,
+        ])
+        .env("PATH", "");
+    let out = run(&mut no_daemon).await;
+    check_code(&out, 2);
+
+    let mut unit_fallback = test.command(copied_cli.to_str().unwrap());
+    unit_fallback
+        .args(["service", "unit", "--user"])
+        .env("PATH", "");
+    let fallback_out = run(&mut unit_fallback).await;
+    check_code(&fallback_out, 0);
+
+    let path_dir = test.dir.join("path-bin");
+    fs::create_dir_all(&path_dir).unwrap();
+    let dummy_daemon = path_dir.join("letmeaccessd");
+    fs::write(&dummy_daemon, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&dummy_daemon, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut unit_path = test.command(copied_cli.to_str().unwrap());
+    unit_path
+        .args(["service", "unit", "--user"])
+        .env("PATH", &path_dir);
+    let path_out = run(&mut unit_path).await;
+    check_code(&path_out, 0);
+    assert!(
+        String::from_utf8_lossy(&path_out.stdout).contains(dummy_daemon.to_str().unwrap()),
+        "{}",
+        String::from_utf8_lossy(&path_out.stdout)
+    );
+}
+
+#[tokio::test]
+async fn daemon_cli_errors_init_if_missing_and_sighup_reload() {
+    let test = Fixture::new();
+
+    let version = run(test
+        .command(env!("CARGO_BIN_EXE_letmeaccessd"))
+        .arg("--version"))
+    .await;
+    check_code(&version, 0);
+    assert!(!version.stdout.is_empty());
+
+    let unknown = run(test
+        .command(env!("CARGO_BIN_EXE_letmeaccessd"))
+        .arg("--unknown"))
+    .await;
+    check_code(&unknown, 2);
+
+    let missing_cfg = run(test
+        .command(env!("CARGO_BIN_EXE_letmeaccessd"))
+        .args(["--config", "missing.yaml"]))
+    .await;
+    check_code(&missing_cfg, 1);
+    assert!(String::from_utf8_lossy(&missing_cfg.stderr).contains("letmeaccess init"));
+
+    let bad_rust_log = run(test
+        .command(env!("CARGO_BIN_EXE_letmeaccessd"))
+        .env("RUST_LOG", "invalid[")
+        .args(["--config", "missing.yaml", "--init-if-missing"]))
+    .await;
+    check_code(&bad_rust_log, 1);
+    assert!(String::from_utf8_lossy(&bad_rust_log.stderr).contains("RUST_LOG"));
+
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    test.init().await;
+    let bind_fail = run(&mut test.daemon(occupied_addr)).await;
+    check_code(&bind_fail, 1);
+    drop(occupied);
+
+    let auto_cfg = test.dir.join("auto.yaml");
+    let mut child = test
+        .command(env!("CARGO_BIN_EXE_letmeaccessd"))
+        .env_remove("RUST_LOG")
+        .args([
+            "--config",
+            auto_cfg.to_str().unwrap(),
+            "--init-if-missing",
+            "--listen",
+            "127.0.0.1:0",
+            "--socket",
+            test.socket.to_str().unwrap(),
+            "--lang",
+            "zh",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(support::DEADLINE, async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("letmeaccessd exited early: {status}");
+            }
+            if test.socket.try_exists().unwrap()
+                && run(&mut test.cli(&["status", "--json"]))
+                    .await
+                    .status
+                    .success()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let pid = child.id().unwrap().to_string();
+    let hup_ok = run(test.command("kill").args(["-HUP", &pid])).await;
+    check_code(&hup_ok, 0);
+    let status_after_ok: StatusView = test.json(&["status"]).await;
+    assert_eq!(status_after_ok.pid, child.id().unwrap());
+
+    fs::write(&auto_cfg, "users: [").unwrap();
+    let hup_bad = run(test.command("kill").args(["-HUP", &pid])).await;
+    check_code(&hup_bad, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let status_after_bad: StatusView = test.json(&["status"]).await;
+    assert_eq!(status_after_bad.pid, child.id().unwrap());
+
+    test.stop(child).await;
+}
